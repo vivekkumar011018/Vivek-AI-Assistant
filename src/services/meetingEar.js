@@ -10,11 +10,11 @@
  */
 
 const MIC_VAD_PROFILES = {
-  instant: { shortSilenceMs: 2200, longSilenceMs: 2700, minSpeechDurationMs: 380 },
-  balanced: { shortSilenceMs: 2500, longSilenceMs: 3000, minSpeechDurationMs: 480 },
-  deep: { shortSilenceMs: 3000, longSilenceMs: 3600, minSpeechDurationMs: 550 },
+  instant: { shortSilenceMs: 850, longSilenceMs: 1250, minSpeechDurationMs: 320 },
+  balanced: { shortSilenceMs: 1450, longSilenceMs: 1950, minSpeechDurationMs: 420 },
+  deep: { shortSilenceMs: 2200, longSilenceMs: 2800, minSpeechDurationMs: 500 },
 };
-const MIC_PARTIAL_INTERVAL_MS = 550;
+const MIC_PARTIAL_INTERVAL_MS = 1250;
 
 function isMacEnv() {
   if (typeof window !== 'undefined' && window.ghostly?.platform) {
@@ -73,12 +73,27 @@ class MeetingEarService {
     this.micPartialSeq = 0;
     this.lastMicPartialEmitAt = 0;
     this.micPartialInFlight = false;
+    this.quickEndpointUtteranceId = null;
+    this.activeGenerationCount = 0;
+    this.volumeListeners = new Set();
+
+    // Adaptive noise floor + onset confirmation (blocks bike/fan/click false triggers)
+    this.micNoiseFloor = 0;
+    this.micVoicedTicks = 0;
+    this.sysNoiseFloor = 0;
+    this.sysVoicedTicks = 0;
+
+    // Tier 2: Real-Time Deepgram Streaming STT state
+    this.liveSttActive = false;
+    this.liveSttUnsubs = [];
+    this.pcmProcessor = null;
+    this.pcmSinkGain = null;
 
     this.speechVolumeThreshold = 6;
     this.shortSilenceMs = MIC_VAD_PROFILES.instant.shortSilenceMs;
     this.longSilenceMs = MIC_VAD_PROFILES.instant.longSilenceMs;
     this.minSpeechDurationMs = MIC_VAD_PROFILES.instant.minSpeechDurationMs;
-    this.idleRecycleMs = 2800;
+    this.idleRecycleMs = 2600;
 
     // System mode IPC unsubscribers
     this.sysUnsubs = [];
@@ -90,7 +105,178 @@ class MeetingEarService {
     this.onPartialAudioCaptured = null; // ({ utteranceId, seq, base64, mimeType, durationMs, targetApp })
     this.onAudioCaptured = null; // ({ utteranceId, base64, mimeType, durationMs, sourceMode, targetApp })
     this.onCandidateAudioCaptured = null; // ({ base64, mimeType, durationMs })
+    this.onCandidatePartialAudioCaptured = null; // ({ utteranceId, seq, base64, mimeType, durationMs })
+    this.onCandidateSpeakingChange = null; // (boolean isSpeaking)
+    this.onLiveTranscriptInterim = null; // ({ utteranceId, seq, text, confidence })
+    this.onLiveTranscriptFinal = null; // ({ utteranceId, text, confidence, sourceMode, targetApp })
     this.onError = null; // (message)
+  }
+
+  attachVoiceBandChain(audioCtx, sourceNode) {
+    const highpass = audioCtx.createBiquadFilter();
+    highpass.type = 'highpass';
+    highpass.frequency.value = 260;
+    highpass.Q.value = 0.7;
+
+    const lowpass = audioCtx.createBiquadFilter();
+    lowpass.type = 'lowpass';
+    lowpass.frequency.value = 3400;
+    lowpass.Q.value = 0.7;
+
+    const analyser = audioCtx.createAnalyser();
+    analyser.fftSize = 512;
+    analyser.smoothingTimeConstant = 0.4;
+
+    sourceNode.connect(highpass);
+    highpass.connect(lowpass);
+    lowpass.connect(analyser);
+    return analyser;
+  }
+
+  cleanupLiveSttListeners() {
+    for (const unsub of this.liveSttUnsubs) {
+      if (typeof unsub === 'function') unsub();
+    }
+    this.liveSttUnsubs = [];
+  }
+
+  cleanupPcmStreamer() {
+    if (this.pcmProcessor) {
+      try {
+        this.pcmProcessor.onaudioprocess = null;
+        this.pcmProcessor.disconnect();
+      } catch {
+        // ignore
+      }
+      this.pcmProcessor = null;
+    }
+    if (this.pcmSinkGain) {
+      try {
+        this.pcmSinkGain.disconnect();
+      } catch {
+        // ignore
+      }
+      this.pcmSinkGain = null;
+    }
+  }
+
+  attachPcmStreamer(audioCtx, sourceNode) {
+    this.cleanupPcmStreamer();
+    if (!audioCtx || !sourceNode || typeof audioCtx.createScriptProcessor !== 'function') return false;
+    if (!window.ghostly?.liveSttSendPcm) return false;
+
+    const inputRate = audioCtx.sampleRate || 48000;
+    const targetRate = 16000;
+    const processor = audioCtx.createScriptProcessor(4096, 1, 1);
+    const silentGain = audioCtx.createGain();
+    silentGain.gain.value = 0;
+
+    processor.onaudioprocess = (event) => {
+      if (!this.isListening || !this.liveSttActive) return;
+      const input = event.inputBuffer.getChannelData(0);
+      if (!input || input.length === 0) return;
+
+      const ratio = inputRate / targetRate;
+      const outLen = Math.max(1, Math.floor(input.length / ratio));
+      const pcm16 = new Int16Array(outLen);
+      for (let i = 0; i < outLen; i++) {
+        const idx = Math.min(input.length - 1, Math.floor(i * ratio));
+        const s = Math.max(-1, Math.min(1, input[idx]));
+        pcm16[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+      }
+      window.ghostly.liveSttSendPcm(new Uint8Array(pcm16.buffer)).catch(() => {});
+    };
+
+    sourceNode.connect(processor);
+    processor.connect(silentGain);
+    silentGain.connect(audioCtx.destination);
+    this.pcmProcessor = processor;
+    this.pcmSinkGain = silentGain;
+    return true;
+  }
+
+  subscribeLiveSttEvents(sourceModeLabel) {
+    this.cleanupLiveSttListeners();
+    if (!window.ghostly?.onLiveSttFinal) return;
+
+    this.liveSttUnsubs.push(
+      window.ghostly.onLiveSttStatus?.((evt) => {
+        if (!this.isListening) return;
+        this.liveSttActive = Boolean(evt?.connected);
+        if (evt?.detail) {
+          this.onStatusDetail?.(evt.detail);
+        }
+      })
+    );
+
+    this.liveSttUnsubs.push(
+      window.ghostly.onLiveSttInterim?.((payload) => {
+        if (!this.isListening || !payload?.text) return;
+        if (this.activeGenerationCount === 0) {
+          this.isSpeaking = true;
+          this.onStatusChange?.('speaking');
+        }
+        this.onLiveTranscriptInterim?.(payload);
+      })
+    );
+
+    this.liveSttUnsubs.push(
+      window.ghostly.onLiveSttFinal?.(async (payload) => {
+        if (!this.isListening || !payload?.text) return;
+        this.isSpeaking = false;
+        this.activeGenerationCount += 1;
+        this.onStatusChange?.('generating');
+        try {
+          await this.onLiveTranscriptFinal?.({
+            ...payload,
+            sourceMode: sourceModeLabel,
+            targetApp: sourceModeLabel === 'mic' ? 'microphone' : this.targetApp || 'all',
+          });
+        } finally {
+          this.activeGenerationCount = Math.max(0, this.activeGenerationCount - 1);
+          if (this.isListening && this.activeGenerationCount === 0) {
+            this.onStatusChange?.(this.isSpeaking ? 'speaking' : 'listening');
+          }
+        }
+      })
+    );
+
+    this.liveSttUnsubs.push(
+      window.ghostly.onLiveSttError?.((msg) => {
+        this.liveSttActive = false;
+        this.cleanupPcmStreamer();
+        if (msg) this.onStatusDetail?.(msg);
+      })
+    );
+  }
+
+  subscribeVolume(listener) {
+    if (typeof listener !== 'function') return () => {};
+    this.volumeListeners.add(listener);
+    return () => this.volumeListeners.delete(listener);
+  }
+
+  emitVolume(level) {
+    this.onVolumeChange?.(level);
+    for (const cb of this.volumeListeners) {
+      try {
+        cb(level);
+      } catch {
+        // ignore listener errors
+      }
+    }
+  }
+
+  notifyQuickEndpointHint(utteranceId, isCompleteQuestion = false) {
+    if (!utteranceId) return;
+    if (isCompleteQuestion && (utteranceId === this.currentMicUtteranceId || utteranceId === this.currentSysUtteranceId)) {
+      this.quickEndpointUtteranceId = utteranceId;
+    } else if (!isCompleteQuestion && this.quickEndpointUtteranceId === utteranceId) {
+      this.quickEndpointUtteranceId = null;
+    }
+    if (window.ghostly?.setAudioEndpointHint) {
+      window.ghostly.setAudioEndpointHint({ utteranceId, isCompleteQuestion }).catch(() => {});
+    }
   }
 
   async setSpeedProfile(profile = 'instant') {
@@ -176,18 +362,21 @@ class MeetingEarService {
   // ─── MODE 1: NATIVE SYSTEM / MEETING AUDIO (macOS ScreenCaptureKit + Windows Loopback) ─
   async startSystemAudioListening() {
     this.cleanupSystemListeners();
+    this.subscribeLiveSttEvents('system');
 
     this.sysUnsubs.push(
       window.ghostly.onSystemAudioLevel(({ level, isSpeaking }) => {
         if (!this.isListening) return;
-        this.onVolumeChange?.(level || 0);
+        this.emitVolume(level || 0);
         this.systemIsSpeaking = !!isSpeaking;
         if (isSpeaking) {
           this.lastSystemVoiceAt = Date.now();
         }
         if (isSpeaking && !this.isSpeaking) {
           this.isSpeaking = true;
-          this.onStatusChange?.('speaking');
+          if (this.activeGenerationCount === 0) {
+            this.onStatusChange?.('speaking');
+          }
         } else if (!isSpeaking && this.isSpeaking) {
           this.isSpeaking = false;
         }
@@ -202,15 +391,20 @@ class MeetingEarService {
           this.systemIsSpeaking = true;
           this.lastSystemVoiceAt = Date.now();
           this.isSpeaking = true;
-          this.onStatusChange?.('speaking');
+          if (this.activeGenerationCount === 0) {
+            this.onStatusChange?.('speaking');
+          }
         } else if (status === 'listening') {
           this.systemIsSpeaking = false;
           this.isSpeaking = false;
-          this.onStatusChange?.('listening');
+          if (this.activeGenerationCount === 0) {
+            this.onStatusChange?.('listening');
+          }
         } else if (status === 'idle') {
           this.systemIsSpeaking = false;
           this.isListening = false;
           this.isSpeaking = false;
+          this.activeGenerationCount = 0;
           this.onStatusChange?.('idle');
         }
       })
@@ -219,7 +413,7 @@ class MeetingEarService {
     if (window.ghostly?.onSystemAudioPartial) {
       this.sysUnsubs.push(
         window.ghostly.onSystemAudioPartial((payload) => {
-          if (!this.isListening || !payload?.base64) return;
+          if (!this.isListening || (!payload?.base64 && !payload?.audioRefId)) return;
           this.onPartialAudioCaptured?.(payload);
         })
       );
@@ -227,20 +421,23 @@ class MeetingEarService {
 
     this.sysUnsubs.push(
       window.ghostly.onSystemAudioCaptured(async (payload) => {
-        if (!payload?.base64) return;
+        if (!payload?.base64 && !payload?.audioRefId) return;
+        this.activeGenerationCount += 1;
         this.onStatusChange?.('generating');
         try {
           await this.onAudioCaptured?.({
             utteranceId: payload.utteranceId,
-            base64: payload.base64,
+            base64: payload.base64 || '',
+            audioRefId: payload.audioRefId || '',
             mimeType: payload.mimeType || 'audio/wav',
             durationMs: payload.durationMs || 0,
             sourceMode: 'system',
             targetApp: payload.targetApp || this.targetApp,
           });
         } finally {
-          if (this.isListening) {
-            this.onStatusChange?.('listening');
+          this.activeGenerationCount = Math.max(0, this.activeGenerationCount - 1);
+          if (this.isListening && this.activeGenerationCount === 0) {
+            this.onStatusChange?.(this.isSpeaking ? 'speaking' : 'listening');
           }
         }
       })
@@ -270,6 +467,7 @@ class MeetingEarService {
       return false;
     }
 
+    this.liveSttActive = Boolean(res?.streamingSttActive);
     this.isListening = true;
     this.isSpeaking = false;
     this.systemIsSpeaking = false;
@@ -308,10 +506,7 @@ class MeetingEarService {
       const AudioCtx = window.AudioContext || window.webkitAudioContext;
       this.sysAudioCtx = new AudioCtx();
       const source = this.sysAudioCtx.createMediaStreamSource(this.sysStream);
-      this.sysAnalyser = this.sysAudioCtx.createAnalyser();
-      this.sysAnalyser.fftSize = 512;
-      this.sysAnalyser.smoothingTimeConstant = 0.4;
-      source.connect(this.sysAnalyser);
+      this.sysAnalyser = this.attachVoiceBandChain(this.sysAudioCtx, source);
 
       this.sysMimeType = this.getSupportedMimeType();
       this.sysLoopbackActive = true;
@@ -320,11 +515,22 @@ class MeetingEarService {
       this.systemIsSpeaking = false;
       this.sysSpeechStartTime = 0;
       this.sysLastSpeechTime = 0;
+      this.sysNoiseFloor = 0;
+      this.sysVoicedTicks = 0;
+
+      this.subscribeLiveSttEvents('system');
+      if (window.ghostly?.liveSttStart) {
+        const sttRes = await window.ghostly.liveSttStart({ speedProfile: this.speedProfile }).catch(() => null);
+        if (sttRes?.ok) {
+          this.liveSttActive = true;
+          this.attachPcmStreamer(this.sysAudioCtx, source);
+        }
+      }
 
       this.startNewSysLoopbackSegment();
       this.startSysLoopbackVadLoop();
 
-      this.onStatusDetail?.('Windows System Audio Loopback');
+      this.onStatusDetail?.(this.liveSttActive ? 'Deepgram Live STT · System Audio' : 'Windows System Audio Loopback');
       this.onStatusChange?.('listening');
       return true;
     } catch (err) {
@@ -393,6 +599,7 @@ class MeetingEarService {
         return;
       }
 
+      this.activeGenerationCount += 1;
       try {
         const base64 = await this.blobToBase64(blob);
         const cleanMime = this.sysMimeType.split(';')[0] || 'audio/webm';
@@ -409,13 +616,14 @@ class MeetingEarService {
         console.error('Error dispatching Windows loopback segment:', err);
         this.onError?.('Failed to process system audio segment: ' + err.message);
       } finally {
-        if (this.isListening) {
-          this.onStatusChange?.('listening');
+        this.activeGenerationCount = Math.max(0, this.activeGenerationCount - 1);
+        if (this.isListening && this.activeGenerationCount === 0) {
+          this.onStatusChange?.(this.isSpeaking ? 'speaking' : 'listening');
         }
       }
     };
 
-    this.sysMediaRecorder.start(120);
+    this.sysMediaRecorder.start(100);
   }
 
   startSysLoopbackVadLoop() {
@@ -434,21 +642,33 @@ class MeetingEarService {
       const rms = Math.sqrt(sumSquares / dataArray.length);
       const level = Math.min(100, Math.round(rms * 380));
 
-      this.onVolumeChange?.(level);
+      this.emitVolume(level);
+      if (this.liveSttActive) return;
 
       const now = Date.now();
-      if (level >= this.speechVolumeThreshold) {
-        if (!this.systemIsSpeaking) {
+      const effectiveThreshold = Math.max(
+        this.speechVolumeThreshold,
+        Math.round(this.sysNoiseFloor * 2.2 + 3)
+      );
+
+      if (level >= effectiveThreshold) {
+        this.sysVoicedTicks += 1;
+        if (!this.systemIsSpeaking && this.sysVoicedTicks >= 4) {
           this.systemIsSpeaking = true;
           this.isSpeaking = true;
           this.sysSpeechStartTime = now;
           this.lastSysPartialEmitAt = now;
           this.sysPartialSeq = 0;
+          this.quickEndpointUtteranceId = null;
           this.currentSysUtteranceId = `sys-${now}-${++this.sysLoopbackUtteranceCounter}`;
-          this.onStatusChange?.('speaking');
+          if (this.activeGenerationCount === 0) {
+            this.onStatusChange?.('speaking');
+          }
         }
-        this.sysLastSpeechTime = now;
-        this.lastSystemVoiceAt = now;
+        if (this.systemIsSpeaking) {
+          this.sysLastSpeechTime = now;
+          this.lastSystemVoiceAt = now;
+        }
 
         const firstDue = this.sysPartialSeq === 0 && now - this.sysSpeechStartTime >= 320;
         const repeatDue =
@@ -465,7 +685,12 @@ class MeetingEarService {
       } else if (this.systemIsSpeaking) {
         const silenceDuration = now - this.sysLastSpeechTime;
         const speechDuration = this.sysLastSpeechTime - this.sysSpeechStartTime;
-        const targetSilenceMs = speechDuration >= 4500 ? this.longSilenceMs : this.shortSilenceMs;
+        const useQuick =
+          this.speedProfile === 'instant' &&
+          this.quickEndpointUtteranceId &&
+          this.quickEndpointUtteranceId === this.currentSysUtteranceId;
+        const baseSilenceMs = speechDuration >= 4500 ? this.longSilenceMs : this.shortSilenceMs;
+        const targetSilenceMs = useQuick ? Math.min(baseSilenceMs, 480) : baseSilenceMs;
 
         if (silenceDuration >= targetSilenceMs) {
           if (speechDuration >= this.minSpeechDurationMs) {
@@ -478,7 +703,7 @@ class MeetingEarService {
             this.sysPartialSeq = 0;
             this.onStatusChange?.('listening');
           }
-        } else {
+        } else if (silenceDuration < 320) {
           const firstDue = this.sysPartialSeq === 0 && now - this.sysSpeechStartTime >= 320;
           const repeatDue =
             this.sysPartialSeq > 0 && now - this.lastSysPartialEmitAt >= MIC_PARTIAL_INTERVAL_MS;
@@ -492,10 +717,17 @@ class MeetingEarService {
             this.emitSysLoopbackPartialSnapshot();
           }
         }
-      } else if (now - this.sysRecorderStartTime >= this.idleRecycleMs) {
-        this.recycleSilentSysLoopbackSegment();
+      } else {
+        this.sysVoicedTicks = 0;
+        const clampedSample = Math.min(18, level);
+        this.sysNoiseFloor = this.sysNoiseFloor === 0
+          ? clampedSample * 0.25
+          : this.sysNoiseFloor * 0.96 + clampedSample * 0.04;
+        if (now - this.sysRecorderStartTime >= this.idleRecycleMs) {
+          this.recycleSilentSysLoopbackSegment();
+        }
       }
-    }, 45);
+    }, 35);
   }
 
   async emitSysLoopbackPartialSnapshot() {
@@ -640,10 +872,7 @@ class MeetingEarService {
       const AudioCtx = window.AudioContext || window.webkitAudioContext;
       this.audioCtx = new AudioCtx();
       const source = this.audioCtx.createMediaStreamSource(this.stream);
-      this.analyser = this.audioCtx.createAnalyser();
-      this.analyser.fftSize = 512;
-      this.analyser.smoothingTimeConstant = 0.4;
-      source.connect(this.analyser);
+      this.analyser = this.attachVoiceBandChain(this.audioCtx, source);
 
       this.mimeType = this.getSupportedMimeType();
       this.isListening = true;
@@ -653,12 +882,23 @@ class MeetingEarService {
       this.micIsSpeaking = false;
       this.speechStartTime = 0;
       this.lastSpeechTime = 0;
+      this.micNoiseFloor = 0;
+      this.micVoicedTicks = 0;
+
+      if (!secondaryTrack && window.ghostly?.liveSttStart) {
+        this.subscribeLiveSttEvents('mic');
+        const sttRes = await window.ghostly.liveSttStart({ speedProfile: this.speedProfile }).catch(() => null);
+        if (sttRes?.ok) {
+          this.liveSttActive = true;
+          this.attachPcmStreamer(this.audioCtx, source);
+        }
+      }
 
       this.startNewRecorderSegment(secondaryTrack);
       this.startMicVadLoop(secondaryTrack);
 
       if (!secondaryTrack) {
-        this.onStatusDetail?.('Microphone Only');
+        this.onStatusDetail?.(this.liveSttActive ? 'Deepgram Live STT · Microphone' : 'Microphone · Voice-Band Adaptive VAD');
         this.onStatusChange?.('listening');
       } else {
         this.onStatusDetail?.('Dual Track: Remote Speaker + Your Mic Context');
@@ -714,7 +954,9 @@ class MeetingEarService {
         this.isListening && (this.sourceMode === 'mic' || (secondaryTrack && this.sourceMode === 'dual'));
 
       if (keepMicAlive) {
+        const wasSpeaking = this.micIsSpeaking;
         this.micIsSpeaking = false;
+        if (secondaryTrack && wasSpeaking) this.onCandidateSpeakingChange?.(false);
         if (!secondaryTrack) this.isSpeaking = false;
         this.speechStartTime = 0;
         this.lastSpeechTime = 0;
@@ -740,6 +982,7 @@ class MeetingEarService {
             durationMs,
           });
         } else {
+          this.activeGenerationCount += 1;
           this.onStatusChange?.('generating');
           await this.onAudioCaptured?.({
             utteranceId: utteranceId || `mic-${Date.now()}-${++this.micUtteranceCounter}`,
@@ -756,13 +999,16 @@ class MeetingEarService {
           this.onError?.('Failed to process audio segment: ' + err.message);
         }
       } finally {
-        if (!secondaryTrack && this.isListening) {
-          this.onStatusChange?.('listening');
+        if (!secondaryTrack) {
+          this.activeGenerationCount = Math.max(0, this.activeGenerationCount - 1);
+          if (this.isListening && this.activeGenerationCount === 0) {
+            this.onStatusChange?.(this.isSpeaking ? 'speaking' : 'listening');
+          }
         }
       }
     };
 
-    this.mediaRecorder.start(120);
+    this.mediaRecorder.start(100);
   }
 
   startMicVadLoop(secondaryTrack = false) {
@@ -782,43 +1028,61 @@ class MeetingEarService {
       const level = Math.min(100, Math.round(rms * 350));
 
       if (!secondaryTrack) {
-        this.onVolumeChange?.(level);
+        this.emitVolume(level);
+        if (this.liveSttActive) return;
       }
 
       const now = Date.now();
       // Echo suppression in Dual mode: avoid starting a [You] segment while remote speaker audio is active
       const systemJustSpoke = secondaryTrack && (this.systemIsSpeaking || now - this.lastSystemVoiceAt < 450);
-      const threshold = secondaryTrack ? (systemJustSpoke ? 18 : 8) : this.speechVolumeThreshold;
+      const baseThreshold = secondaryTrack ? (systemJustSpoke ? 18 : 8) : this.speechVolumeThreshold;
+      const threshold = Math.max(baseThreshold, Math.round(this.micNoiseFloor * 2.3 + 4));
 
       if (level >= threshold && (!systemJustSpoke || level >= 18)) {
-        if (!this.micIsSpeaking) {
+        this.micVoicedTicks += 1;
+        if (!this.micIsSpeaking && this.micVoicedTicks >= 4) {
           this.micIsSpeaking = true;
           this.speechStartTime = now;
           this.lastMicPartialEmitAt = now;
           this.micPartialSeq = 0;
+          this.quickEndpointUtteranceId = null;
           this.currentMicUtteranceId = `mic-${now}-${++this.micUtteranceCounter}`;
-          if (!secondaryTrack) {
+          if (secondaryTrack) {
+            this.onCandidateSpeakingChange?.(true);
+          } else {
             this.isSpeaking = true;
-            this.onStatusChange?.('speaking');
+            if (this.activeGenerationCount === 0) {
+              this.onStatusChange?.('speaking');
+            }
           }
         }
-        this.lastSpeechTime = now;
-        const firstDue = this.micPartialSeq === 0 && now - this.speechStartTime >= 320;
-        const repeatDue = this.micPartialSeq > 0 && now - this.lastMicPartialEmitAt >= MIC_PARTIAL_INTERVAL_MS;
+        if (this.micIsSpeaking) {
+          this.lastSpeechTime = now;
+        }
+        const partialHandler = secondaryTrack ? this.onCandidatePartialAudioCaptured : this.onPartialAudioCaptured;
+        const firstDelay = secondaryTrack ? 750 : 320;
+        const repeatDelay = secondaryTrack ? 1500 : MIC_PARTIAL_INTERVAL_MS;
+        const firstDue = this.micPartialSeq === 0 && now - this.speechStartTime >= firstDelay;
+        const repeatDue = this.micPartialSeq > 0 && now - this.lastMicPartialEmitAt >= repeatDelay;
         if (
-          !secondaryTrack &&
-          this.onPartialAudioCaptured &&
+          partialHandler &&
           !this.micPartialInFlight &&
           this.chunks.length >= 2 &&
           (firstDue || repeatDue)
         ) {
           this.lastMicPartialEmitAt = now;
-          this.emitMicPartialSnapshot();
+          this.emitMicPartialSnapshot(secondaryTrack);
         }
       } else if (this.micIsSpeaking) {
         const silenceDuration = now - this.lastSpeechTime;
         const speechDuration = this.lastSpeechTime - this.speechStartTime;
-        const targetSilenceMs = speechDuration >= 4500 ? this.longSilenceMs : this.shortSilenceMs;
+        const useQuick =
+          !secondaryTrack &&
+          this.speedProfile === 'instant' &&
+          this.quickEndpointUtteranceId &&
+          this.quickEndpointUtteranceId === this.currentMicUtteranceId;
+        const baseSilenceMs = speechDuration >= 4500 ? this.longSilenceMs : this.shortSilenceMs;
+        const targetSilenceMs = useQuick ? Math.min(baseSilenceMs, 480) : baseSilenceMs;
 
         if (silenceDuration >= targetSilenceMs) {
           if (speechDuration >= this.minSpeechDurationMs) {
@@ -828,33 +1092,45 @@ class MeetingEarService {
             this.speechStartTime = 0;
             this.currentMicUtteranceId = null;
             this.micPartialSeq = 0;
-            if (!secondaryTrack) {
+            if (secondaryTrack) {
+              this.onCandidateSpeakingChange?.(false);
+            } else {
               this.isSpeaking = false;
               this.onStatusChange?.('listening');
             }
           }
-        } else {
-          const firstDue = this.micPartialSeq === 0 && now - this.speechStartTime >= 320;
-          const repeatDue = this.micPartialSeq > 0 && now - this.lastMicPartialEmitAt >= MIC_PARTIAL_INTERVAL_MS;
+        } else if (silenceDuration < 320) {
+          const partialHandler = secondaryTrack ? this.onCandidatePartialAudioCaptured : this.onPartialAudioCaptured;
+          const firstDelay = secondaryTrack ? 750 : 320;
+          const repeatDelay = secondaryTrack ? 1500 : MIC_PARTIAL_INTERVAL_MS;
+          const firstDue = this.micPartialSeq === 0 && now - this.speechStartTime >= firstDelay;
+          const repeatDue = this.micPartialSeq > 0 && now - this.lastMicPartialEmitAt >= repeatDelay;
           if (
-            !secondaryTrack &&
-            this.onPartialAudioCaptured &&
+            partialHandler &&
             !this.micPartialInFlight &&
             this.chunks.length >= 2 &&
             (firstDue || repeatDue)
           ) {
             this.lastMicPartialEmitAt = now;
-            this.emitMicPartialSnapshot();
+            this.emitMicPartialSnapshot(secondaryTrack);
           }
         }
-      } else if (now - this.recorderStartTime >= this.idleRecycleMs) {
-        this.recycleSilentMicSegment();
+      } else {
+        this.micVoicedTicks = 0;
+        const clampedSample = Math.min(18, level);
+        this.micNoiseFloor = this.micNoiseFloor === 0
+          ? clampedSample * 0.25
+          : this.micNoiseFloor * 0.96 + clampedSample * 0.04;
+        if (now - this.recorderStartTime >= this.idleRecycleMs) {
+          this.recycleSilentMicSegment();
+        }
       }
-    }, 45);
+    }, 35);
   }
 
-  async emitMicPartialSnapshot() {
-    if (!this.onPartialAudioCaptured || this.chunks.length === 0 || !this.currentMicUtteranceId) return;
+  async emitMicPartialSnapshot(secondaryTrack = false) {
+    const targetHandler = secondaryTrack ? this.onCandidatePartialAudioCaptured : this.onPartialAudioCaptured;
+    if (!targetHandler || this.chunks.length === 0 || !this.currentMicUtteranceId) return;
     this.micPartialInFlight = true;
     const utteranceId = this.currentMicUtteranceId;
     const seq = ++this.micPartialSeq;
@@ -864,7 +1140,7 @@ class MeetingEarService {
       const base64 = await this.blobToBase64(snapshotBlob);
       if (!this.isListening || !this.micIsSpeaking || this.currentMicUtteranceId !== utteranceId) return;
       const cleanMime = this.mimeType.split(';')[0] || 'audio/webm';
-      this.onPartialAudioCaptured({
+      targetHandler({
         utteranceId,
         seq,
         base64,
@@ -904,6 +1180,10 @@ class MeetingEarService {
 
   async forceTriggerNow() {
     if (!this.isListening) return false;
+    if (this.liveSttActive && window.ghostly?.liveSttForceFinalize) {
+      const res = await window.ghostly.liveSttForceFinalize().catch(() => null);
+      if (res?.triggered) return true;
+    }
     if (this.sysLoopbackActive) {
       this.flushSysLoopbackSegment(true);
       return true;
@@ -916,7 +1196,21 @@ class MeetingEarService {
     return true;
   }
 
-  blobToBase64(blob) {
+  async blobToBase64(blob) {
+    if (blob && typeof blob.arrayBuffer === 'function' && typeof btoa === 'function') {
+      try {
+        const buffer = await blob.arrayBuffer();
+        const bytes = new Uint8Array(buffer);
+        const chunkSize = 0x8000;
+        let binary = '';
+        for (let i = 0; i < bytes.length; i += chunkSize) {
+          binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+        }
+        return btoa(binary);
+      } catch {
+        // fallback to FileReader
+      }
+    }
     return new Promise((resolve, reject) => {
       const reader = new FileReader();
       reader.onloadend = () => {
@@ -971,6 +1265,17 @@ class MeetingEarService {
     this.isSpeaking = false;
     this.systemIsSpeaking = false;
     this.micIsSpeaking = false;
+    this.liveSttActive = false;
+
+    this.cleanupLiveSttListeners();
+    this.cleanupPcmStreamer();
+    if (window.ghostly?.liveSttStop) {
+      try {
+        await window.ghostly.liveSttStop();
+      } catch {
+        // ignore
+      }
+    }
 
     this.cleanupSystemListeners();
     this.cleanupSysLoopback();
@@ -983,7 +1288,13 @@ class MeetingEarService {
     }
 
     this.cleanupMic();
-    this.onVolumeChange?.(0);
+    this.activeGenerationCount = 0;
+    this.quickEndpointUtteranceId = null;
+    this.micNoiseFloor = 0;
+    this.micVoicedTicks = 0;
+    this.sysNoiseFloor = 0;
+    this.sysVoicedTicks = 0;
+    this.emitVolume(0);
     this.onStatusDetail?.('');
     this.onStatusChange?.('idle');
   }

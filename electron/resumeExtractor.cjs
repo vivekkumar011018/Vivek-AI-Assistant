@@ -250,7 +250,7 @@ async function extractResumeFromFile(filePath, options = {}) {
   if (ext === '.docx') {
     try {
       const mammoth = require('mammoth');
-      const result = await mammoth.extractRawText({ path: filePath });
+      const result = await mammoth.extractRawText({ path: safePath });
       const cleaned = cleanExtractedText(result?.value || '');
       if (cleaned) {
         return {

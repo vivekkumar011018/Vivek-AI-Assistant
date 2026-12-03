@@ -8,27 +8,27 @@ const BITS_PER_SAMPLE = 16;
 const BYTES_PER_SEC = SAMPLE_RATE * CHANNELS * (BITS_PER_SAMPLE / 8); // 32000 bytes/sec
 const PRE_ROLL_BYTES = Math.floor(BYTES_PER_SEC * 0.35); // 350ms pre-roll ring buffer
 const MAX_UTTERANCE_BYTES = BYTES_PER_SEC * 45; // Cap single utterance at 45s safety limit
-const MAX_PARTIAL_SNAPSHOT_BYTES = Math.floor(BYTES_PER_SEC * 24); // Keep up to 24s so full question stays visible live
-const PARTIAL_EMIT_INTERVAL_MS = 550;
+const MAX_PARTIAL_SNAPSHOT_BYTES = Math.floor(BYTES_PER_SEC * 12); // Keep up to 12s live caption window (2x lighter payloads)
+const PARTIAL_EMIT_INTERVAL_MS = 1250; // Prevent Gemini free-tier RPM flooding during live speech
 
 const VAD_PROFILES = {
   instant: {
-    shortSilenceMs: 2200,  // Holds naturally through 1-2s mid-question pauses
-    longSilenceMs: 2700,   // Multi-sentence thoughts stay in one utterance
-    minSpeechDurationMs: 380,
-    pollIntervalMs: 40,
+    shortSilenceMs: 850,   // Crisp end-of-question trigger while clearing natural <600ms comma/breath pauses
+    longSilenceMs: 1250,   // Multi-sentence thoughts finalize rapidly once speaker stops
+    minSpeechDurationMs: 320,
+    pollIntervalMs: 35,
   },
   balanced: {
-    shortSilenceMs: 2500,
-    longSilenceMs: 3000,
-    minSpeechDurationMs: 450,
-    pollIntervalMs: 55,
+    shortSilenceMs: 1450,
+    longSilenceMs: 1950,
+    minSpeechDurationMs: 420,
+    pollIntervalMs: 50,
   },
   deep: {
-    shortSilenceMs: 3000,
-    longSilenceMs: 3600,
+    shortSilenceMs: 2200,
+    longSilenceMs: 2800,
     minSpeechDurationMs: 500,
-    pollIntervalMs: 70,
+    pollIntervalMs: 65,
   },
 };
 
@@ -68,6 +68,7 @@ class SystemAudioManager {
     this.partialSeq = 0;
     this.utteranceCounter = 0;
     this.currentUtteranceId = null;
+    this.quickEndpointUtteranceId = null;
 
     this.preRollBuffers = [];
     this.preRollByteCount = 0;
@@ -75,6 +76,9 @@ class SystemAudioManager {
     this.speechByteCount = 0;
 
     this.speechVolumeThreshold = 4; // 0..100 RMS scale (system audio is clean, no mic hiss)
+    this.noiseFloor = 0; // Adaptive EMA background noise floor (0..100)
+    this.voicedStreakMs = 0; // Consecutive voiced speech duration for onset hysteresis
+    this.streamingSttActive = false; // When Tier 2 live WebSocket STT owns turn segmentation
     this.shortSilenceMs = VAD_PROFILES.instant.shortSilenceMs;
     this.longSilenceMs = VAD_PROFILES.instant.longSilenceMs;
     this.minSpeechDurationMs = VAD_PROFILES.instant.minSpeechDurationMs;
@@ -87,6 +91,7 @@ class SystemAudioManager {
     // Callbacks
     this.onLevel = null; // ({ level, isSpeaking })
     this.onStatus = null; // ({ status, message })
+    this.onPcmFrame = null; // (Buffer 16kHz Int16LE PCM) for Tier 2 real-time streaming STT
     this.onPartialAudio = null; // ({ utteranceId, seq, base64, mimeType, durationMs, targetApp })
     this.onUtterance = null; // ({ utteranceId, base64, mimeType, durationMs, targetApp })
     this.onError = null; // (message)
@@ -105,6 +110,17 @@ class SystemAudioManager {
       this.startVadLoop();
     }
     return { speedProfile: this.speedProfile, ...cfg };
+  }
+
+  setQuickEndpointHint(utteranceId, isCompleteQuestion = false) {
+    if (isCompleteQuestion && utteranceId && utteranceId === this.currentUtteranceId) {
+      this.quickEndpointUtteranceId = utteranceId;
+      return true;
+    }
+    if (!isCompleteQuestion && utteranceId === this.quickEndpointUtteranceId) {
+      this.quickEndpointUtteranceId = null;
+    }
+    return false;
   }
 
   isAvailable() {
@@ -169,7 +185,12 @@ class SystemAudioManager {
       const now = Date.now();
       const silenceDuration = now - this.lastSpeechTime;
       const speechDuration = this.lastSpeechTime - this.speechStartTime;
-      const targetSilenceMs = speechDuration >= 4500 ? this.longSilenceMs : this.shortSilenceMs;
+      const useQuickEndpoint =
+        this.speedProfile === 'instant' &&
+        this.quickEndpointUtteranceId &&
+        this.quickEndpointUtteranceId === this.currentUtteranceId;
+      const baseSilenceMs = speechDuration >= 4500 ? this.longSilenceMs : this.shortSilenceMs;
+      const targetSilenceMs = useQuickEndpoint ? Math.min(baseSilenceMs, 480) : baseSilenceMs;
 
       if (silenceDuration >= targetSilenceMs) {
         if (speechDuration >= this.minSpeechDurationMs) {
@@ -187,7 +208,10 @@ class SystemAudioManager {
         return;
       }
 
-      // Emit rolling partial audio snapshot quickly (first at 350ms, then every 550ms)
+      // Skip emitting a brand new partial STT call once the speaker is pausing cleanly at end-of-turn
+      if (silenceDuration >= 320) return;
+
+      // Emit rolling partial audio snapshot cleanly (first at 350ms, then every 1250ms)
       const partialReady =
         this.partialSeq === 0
           ? this.speechByteCount >= BYTES_PER_SEC * 0.35
@@ -289,17 +313,30 @@ class SystemAudioManager {
   }
 
   processPcmChunk(chunk) {
-    // Compute RMS of Int16LE PCM
+    // Compute RMS + Zero-Crossing Rate of Int16LE PCM for speech-aware adaptive VAD
     const numSamples = Math.floor(chunk.length / 2);
     if (numSamples === 0) return;
 
+    // Tier 2: forward raw 16kHz Int16LE PCM directly to live WebSocket STT if active
+    if (this.onPcmFrame) {
+      this.onPcmFrame(chunk);
+    }
+
     let sumSquares = 0;
+    let zeroCrossings = 0;
+    let prevSample = 0;
     for (let i = 0; i + 1 < chunk.length; i += 2) {
       const sample = chunk.readInt16LE(i) / 32768.0;
       sumSquares += sample * sample;
+      if (i > 0 && ((sample >= 0 && prevSample < 0) || (sample < 0 && prevSample >= 0))) {
+        zeroCrossings++;
+      }
+      prevSample = sample;
     }
     const rms = Math.sqrt(sumSquares / numSamples);
     const level = Math.min(100, Math.round(rms * 420));
+    const zcr = numSamples > 1 ? zeroCrossings / (numSamples - 1) : 0;
+    const chunkDurationMs = (chunk.length / BYTES_PER_SEC) * 1000;
 
     const now = Date.now();
     if (now - this.lastLevelEmitTime >= 50) {
@@ -307,12 +344,27 @@ class SystemAudioManager {
       this.onLevel?.({ level, isSpeaking: this.isSpeaking });
     }
 
-    if (level >= this.speechVolumeThreshold) {
-      if (!this.isSpeaking) {
+    // When Tier 2 live streaming STT owns turn segmentation, keep only level metering
+    if (this.streamingSttActive) {
+      return;
+    }
+
+    const effectiveThreshold = Math.max(
+      this.speechVolumeThreshold,
+      Math.round(this.noiseFloor * 2.2 + 3)
+    );
+    // Reject low-frequency rumble (bike engines / AC hum: zcr < 0.025) when below strong speech levels
+    const isLowFreqRumble = zcr < 0.025 && level < 40;
+    const isVoicedChunk = level >= effectiveThreshold && !isLowFreqRumble;
+
+    if (isVoicedChunk) {
+      this.voicedStreakMs += chunkDurationMs;
+      if (!this.isSpeaking && this.voicedStreakMs >= 110) {
         this.isSpeaking = true;
         this.speechStartTime = now;
         this.lastPartialEmitTime = now;
         this.partialSeq = 0;
+        this.quickEndpointUtteranceId = null;
         this.currentUtteranceId = `utt-${Date.now()}-${++this.utteranceCounter}`;
         // Prepend pre-roll ring buffer so initial syllables aren't clipped
         this.speechBuffers = [...this.preRollBuffers];
@@ -321,7 +373,18 @@ class SystemAudioManager {
         this.preRollByteCount = 0;
         this.onStatus?.({ status: 'speaking', utteranceId: this.currentUtteranceId });
       }
-      this.lastSpeechTime = now;
+      if (this.isSpeaking) {
+        this.lastSpeechTime = now;
+      }
+    } else {
+      this.voicedStreakMs = 0;
+      if (!this.isSpeaking) {
+        // Adapt background noise floor slowly while silent (capped so loud speech never locks out)
+        const clampedSample = Math.min(18, level);
+        this.noiseFloor = this.noiseFloor === 0
+          ? clampedSample * 0.25
+          : this.noiseFloor * 0.96 + clampedSample * 0.04;
+      }
     }
 
     if (this.isSpeaking) {
@@ -342,9 +405,9 @@ class SystemAudioManager {
   }
 
   trimTrailingSilence(pcmBuffer) {
-    // Keep up to 120ms tail after the last audible frame so upload stays tiny & fast
+    // Keep up to 80ms tail after the last audible frame so upload stays tiny & fast
     const frameBytes = Math.floor(BYTES_PER_SEC * 0.04); // 40ms frames (1280 bytes, even)
-    const minKeepBytes = Math.floor(BYTES_PER_SEC * 0.45);
+    const minKeepBytes = Math.floor(BYTES_PER_SEC * 0.40);
     if (pcmBuffer.length <= minKeepBytes) return pcmBuffer;
 
     let lastAudibleEnd = pcmBuffer.length;
@@ -357,7 +420,7 @@ class SystemAudioManager {
       }
       const level = Math.min(100, Math.round(Math.sqrt(sumSquares / samples) * 420));
       if (level >= this.speechVolumeThreshold) {
-        lastAudibleEnd = Math.min(pcmBuffer.length, offset + frameBytes * 4); // +120ms decay tail
+        lastAudibleEnd = Math.min(pcmBuffer.length, offset + frameBytes * 3); // +80ms decay tail
         break;
       }
     }
@@ -375,6 +438,7 @@ class SystemAudioManager {
     this.isSpeaking = false;
     this.speechStartTime = 0;
     this.currentUtteranceId = null;
+    this.quickEndpointUtteranceId = null;
     this.partialSeq = 0;
     this.speechBuffers = [];
     this.speechByteCount = 0;
@@ -424,7 +488,10 @@ class SystemAudioManager {
     this.lastSpeechTime = 0;
     this.lastPartialEmitTime = 0;
     this.partialSeq = 0;
+    this.voicedStreakMs = 0;
+    this.noiseFloor = 0;
     this.currentUtteranceId = null;
+    this.quickEndpointUtteranceId = null;
     this.preRollBuffers = [];
     this.preRollByteCount = 0;
     this.speechBuffers = [];

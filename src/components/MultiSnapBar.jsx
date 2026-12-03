@@ -54,6 +54,10 @@ export default function MultiSnapBar({
         </div>
       </div>
 
+      <div className="multi-snap-hint">
+        Optional: add a query in the box below, then press <strong>Enter</strong>, <strong>↑ Send</strong>, or <strong>⚡ Solve</strong>.
+      </div>
+
       <div className="multi-snap-strip">
         {screenshots.map((snap, idx) => (
           <div key={snap.id} className="snap-thumb-card">

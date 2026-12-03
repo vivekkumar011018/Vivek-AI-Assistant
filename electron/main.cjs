@@ -4,6 +4,7 @@ app.setName("ghostly-overlay");
 const path = require('path');
 const fs = require('fs');
 const systemAudioManager = require('./systemAudioManager.cjs');
+const deepgramClient = require('./deepgramClient.cjs');
 const crypto = require('crypto');
 const { extractResumeFromFile } = require('./resumeExtractor.cjs');
 const {
@@ -34,6 +35,8 @@ let isMinimizedToLogo = false;
 let isGazeMode = false;
 let normalBounds = null;
 let preGazeBounds = null;
+let appliedSidePanelWidth = 0;
+let preGazeSidePanelWidth = 0;
 const tempFilesToCleanup = new Set();
 
 // ─── ZERO-KEY VAULT & ENCRYPTED SETTINGS (Keys never leave Main) ────
@@ -47,22 +50,59 @@ const vaultKeys = {
   gemini: '',
   openai: '',
   claude: '',
+  deepgram: '',
 };
 
 const activeAiControllers = new Map();
+const mainAudioBuffers = new Map();
+const MAX_MAIN_AUDIO_BUFFERS = 24;
+let vaultOpQueue = Promise.resolve();
+
+function storeMainAudioBuffer(refId, base64, mimeType = 'audio/wav') {
+  if (!refId || !base64) return;
+  if (mainAudioBuffers.has(refId)) mainAudioBuffers.delete(refId);
+  mainAudioBuffers.set(refId, { base64, mimeType });
+  if (mainAudioBuffers.size > MAX_MAIN_AUDIO_BUFFERS) {
+    const oldest = mainAudioBuffers.keys().next().value;
+    if (oldest) mainAudioBuffers.delete(oldest);
+  }
+}
+
+function getMainAudioBuffer(refId) {
+  if (!refId) return null;
+  return mainAudioBuffers.get(refId) || null;
+}
+
+function runVaultLocked(fn) {
+  const next = vaultOpQueue.then(fn, fn);
+  vaultOpQueue = next.catch(() => {});
+  return next;
+}
 
 function getStoredKey(provider = 'gemini') {
   return vaultKeys[provider] || '';
 }
 
-function readRawVaultFromDisk() {
+async function readRawVaultFromDisk() {
   try {
     if (!fs.existsSync(KEY_FILE)) return {};
-    const raw = fs.readFileSync(KEY_FILE);
-    if (safeStorage.isEncryptionAvailable()) {
+    const raw = await fs.promises.readFile(KEY_FILE);
+    if (!raw || raw.length === 0) return {};
+    await app.whenReady();
+    if (await safeStorage.isAsyncEncryptionAvailable()) {
       try {
-        const decrypted = safeStorage.decryptString(raw);
-        return JSON.parse(decrypted);
+        const decrypted = await safeStorage.decryptStringAsync(raw);
+        const plainText = typeof decrypted === 'string' ? decrypted : decrypted?.result || '';
+        const parsed = JSON.parse(plainText);
+        if (decrypted && typeof decrypted === 'object' && decrypted.shouldReEncrypt && plainText) {
+          try {
+            const reEncrypted = await safeStorage.encryptStringAsync(plainText);
+            await fs.promises.writeFile(KEY_FILE, reEncrypted, { mode: 0o600 });
+          } catch {
+            // Non-fatal: next write will also re-encrypt with the latest key
+          }
+        }
+        return parsed;
       } catch {
         // Fallback only if upgrading from an older unencrypted settings file
         return JSON.parse(raw.toString('utf-8'));
@@ -74,22 +114,27 @@ function readRawVaultFromDisk() {
   }
 }
 
-function hydrateVaultKeysFromDisk() {
-  const raw = readRawVaultFromDisk();
+async function hydrateVaultKeysFromDisk() {
+  const raw = await readRawVaultFromDisk();
   for (const p of PROVIDER_IDS) {
     const k = normalizeSecretInput(raw?.[p] || '');
     if (k && !isMaskedApiKeyHint(k)) {
       vaultKeys[p] = k;
     }
   }
+  const dg = normalizeSecretInput(raw?.deepgramKey || raw?.deepgram || '');
+  if (dg && !isMaskedApiKeyHint(dg)) {
+    vaultKeys.deepgram = dg;
+  }
   return raw;
 }
 
-function writeVaultToDisk(mergedState) {
-  const encryptionAvailable = safeStorage.isEncryptionAvailable();
+async function writeVaultToDisk(mergedState) {
+  await app.whenReady();
+  const encryptionAvailable = await safeStorage.isAsyncEncryptionAvailable();
   if (encryptionAvailable) {
-    const encrypted = safeStorage.encryptString(JSON.stringify(mergedState));
-    fs.writeFileSync(KEY_FILE, encrypted, { mode: 0o600 });
+    const encrypted = await safeStorage.encryptStringAsync(JSON.stringify(mergedState));
+    await fs.promises.writeFile(KEY_FILE, encrypted, { mode: 0o600 });
     return { persistedSecrets: true, encryptionAvailable: true };
   }
 
@@ -97,101 +142,129 @@ function writeVaultToDisk(mergedState) {
   // Persist non-secret preferences to disk while keeping API keys in Main process memory only.
   const prefsOnly = Object.create(null);
   for (const [k, v] of Object.entries(mergedState)) {
-    if (PROVIDER_IDS.includes(k)) continue;
+    if (PROVIDER_IDS.includes(k) || k === 'deepgramKey' || k === 'deepgram') continue;
     prefsOnly[k] = v;
   }
-  fs.writeFileSync(KEY_FILE, JSON.stringify(prefsOnly), { encoding: 'utf-8', mode: 0o600 });
+  await fs.promises.writeFile(KEY_FILE, JSON.stringify(prefsOnly), { encoding: 'utf-8', mode: 0o600 });
   return { persistedSecrets: false, encryptionAvailable: false };
 }
 
-function loadVaultPublic() {
-  const raw = hydrateVaultKeysFromDisk();
-  return sanitizeVaultPublicView(
-    { ...raw, ...vaultKeys },
-    { encryptionAvailable: safeStorage.isEncryptionAvailable() }
-  );
+async function loadVaultPublic() {
+  return runVaultLocked(async () => {
+    const raw = await hydrateVaultKeysFromDisk();
+    await app.whenReady();
+    const encryptionAvailable = await safeStorage.isAsyncEncryptionAvailable();
+    return sanitizeVaultPublicView(
+      { ...raw, ...vaultKeys, deepgramKey: vaultKeys.deepgram },
+      { encryptionAvailable }
+    );
+  });
 }
 
-function saveVaultSettings(incomingPayload) {
+async function saveVaultSettings(incomingPayload) {
   const cleanPayload = sanitizeSettingsPayload(incomingPayload);
   if (!cleanPayload) return { ok: false, error: 'Invalid settings payload.' };
 
-  const existing = hydrateVaultKeysFromDisk();
-  const clearedSet = new Set(
-    Array.isArray(cleanPayload.clearedProviders)
-      ? cleanPayload.clearedProviders.filter((p) => PROVIDER_IDS.includes(p))
-      : []
-  );
+  return runVaultLocked(async () => {
+    const existing = await hydrateVaultKeysFromDisk();
+    const clearedSet = new Set(
+      Array.isArray(cleanPayload.clearedProviders)
+        ? cleanPayload.clearedProviders.filter((p) => PROVIDER_IDS.includes(p))
+        : []
+    );
 
-  for (const p of PROVIDER_IDS) {
-    if (clearedSet.has(p)) {
-      vaultKeys[p] = '';
-      continue;
+    for (const p of PROVIDER_IDS) {
+      if (clearedSet.has(p)) {
+        vaultKeys[p] = '';
+        continue;
+      }
+      const candidateRaw =
+        cleanPayload.providerKeys && typeof cleanPayload.providerKeys === 'object'
+          ? cleanPayload.providerKeys[p]
+          : cleanPayload[p];
+      const normalized = normalizeSecretInput(candidateRaw || '');
+      if (normalized && !isMaskedApiKeyHint(normalized)) {
+        vaultKeys[p] = normalized;
+      }
     }
-    const candidateRaw =
-      cleanPayload.providerKeys && typeof cleanPayload.providerKeys === 'object'
-        ? cleanPayload.providerKeys[p]
-        : cleanPayload[p];
-    const normalized = normalizeSecretInput(candidateRaw || '');
-    if (normalized && !isMaskedApiKeyHint(normalized)) {
-      vaultKeys[p] = normalized;
-    }
-  }
 
-  const merged = Object.create(null);
-  for (const [k, v] of Object.entries(existing)) {
-    if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
-    merged[k] = v;
-  }
-  for (const [k, v] of Object.entries(cleanPayload)) {
-    if (
-      k === 'providerKeys' ||
-      k === 'clearedProviders' ||
-      k === 'hasKeys' ||
-      k === 'keyHints' ||
-      k === 'encryptionAvailable' ||
-      PROVIDER_IDS.includes(k)
-    ) {
-      continue;
+    if (cleanPayload.clearDeepgramKey) {
+      vaultKeys.deepgram = '';
+    } else if (typeof cleanPayload.deepgramKey === 'string') {
+      const normalizedDg = normalizeSecretInput(cleanPayload.deepgramKey);
+      if (normalizedDg && !isMaskedApiKeyHint(normalizedDg)) {
+        vaultKeys.deepgram = normalizedDg;
+      }
     }
-    merged[k] = v;
-  }
-  for (const p of PROVIDER_IDS) {
-    merged[p] = vaultKeys[p] || '';
-  }
 
-  const writeRes = writeVaultToDisk(merged);
-  const publicView = sanitizeVaultPublicView(merged, {
-    encryptionAvailable: writeRes.encryptionAvailable,
+    const merged = Object.create(null);
+    for (const [k, v] of Object.entries(existing)) {
+      if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+      merged[k] = v;
+    }
+    for (const [k, v] of Object.entries(cleanPayload)) {
+      if (
+        k === 'providerKeys' ||
+        k === 'clearedProviders' ||
+        k === 'hasKeys' ||
+        k === 'keyHints' ||
+        k === 'deepgramKey' ||
+        k === 'clearDeepgramKey' ||
+        k === 'hasDeepgramKey' ||
+        k === 'deepgramKeyHint' ||
+        k === 'encryptionAvailable' ||
+        PROVIDER_IDS.includes(k)
+      ) {
+        continue;
+      }
+      merged[k] = v;
+    }
+    for (const p of PROVIDER_IDS) {
+      merged[p] = vaultKeys[p] || '';
+    }
+    merged.deepgramKey = vaultKeys.deepgram || '';
+
+    const writeRes = await writeVaultToDisk(merged);
+    const warmupTarget =
+      (merged.activeProvider && vaultKeys[merged.activeProvider] && merged.activeProvider) ||
+      PROVIDER_IDS.find((p) => Boolean(vaultKeys[p]));
+    if (warmupTarget && vaultKeys[warmupTarget]) {
+      warmupProvider(warmupTarget).catch(() => {});
+    }
+    const publicView = sanitizeVaultPublicView(merged, {
+      encryptionAvailable: writeRes.encryptionAvailable,
+    });
+    return {
+      ok: true,
+      persistedSecrets: writeRes.persistedSecrets,
+      ...publicView,
+    };
   });
-  return {
-    ok: true,
-    persistedSecrets: writeRes.persistedSecrets,
-    ...publicView,
-  };
 }
 
-function clearVaultProviderKey(providerId) {
+async function clearVaultProviderKey(providerId) {
   if (!PROVIDER_IDS.includes(providerId)) {
     return { ok: false, error: 'Unknown provider.' };
   }
-  const existing = hydrateVaultKeysFromDisk();
-  vaultKeys[providerId] = '';
-  const merged = Object.create(null);
-  for (const [k, v] of Object.entries(existing)) {
-    if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
-    merged[k] = v;
-  }
-  for (const p of PROVIDER_IDS) {
-    merged[p] = vaultKeys[p] || '';
-  }
-  const writeRes = writeVaultToDisk(merged);
-  return {
-    ok: true,
-    ...sanitizeVaultPublicView(merged, {
-      encryptionAvailable: writeRes.encryptionAvailable,
-    }),
-  };
+  return runVaultLocked(async () => {
+    const existing = await hydrateVaultKeysFromDisk();
+    vaultKeys[providerId] = '';
+    const merged = Object.create(null);
+    for (const [k, v] of Object.entries(existing)) {
+      if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+      merged[k] = v;
+    }
+    for (const p of PROVIDER_IDS) {
+      merged[p] = vaultKeys[p] || '';
+    }
+    const writeRes = await writeVaultToDisk(merged);
+    return {
+      ok: true,
+      ...sanitizeVaultPublicView(merged, {
+        encryptionAvailable: writeRes.encryptionAvailable,
+      }),
+    };
+  });
 }
 
 function abortAllActiveAiRequests() {
@@ -205,8 +278,8 @@ function abortAllActiveAiRequests() {
   activeAiControllers.clear();
 }
 
-// ─── FULL SCREEN CAPTURE (Exact Native Resolution) ──────────────────
-async function captureFullScreen() {
+// ─── FULL SCREEN CAPTURE (Exact Native Resolution or Fast AI JPEG) ──
+async function captureFullScreen(options = {}) {
   if (process.platform === 'darwin') {
     const status = systemPreferences.getMediaAccessStatus('screen');
     if (status === 'denied') {
@@ -218,11 +291,18 @@ async function captureFullScreen() {
     }
   }
 
-  // Get primary display resolution with Retina scale factor
+  const fastJpeg = Boolean(options?.fastJpeg);
   const primary = screen.getPrimaryDisplay();
   const scale = primary.scaleFactor || 2;
-  const targetW = Math.round(primary.size.width * scale);
-  const targetH = Math.round(primary.size.height * scale);
+  let targetW = Math.round(primary.size.width * scale);
+  let targetH = Math.round(primary.size.height * scale);
+
+  if (fastJpeg) {
+    const maxDim = Math.max(800, Math.min(2000, Number(options?.maxDim) || 1600));
+    const ratio = Math.min(1, maxDim / Math.max(targetW, targetH));
+    targetW = Math.max(1, Math.round(targetW * ratio));
+    targetH = Math.max(1, Math.round(targetH * ratio));
+  }
 
   const sources = await desktopCapturer.getSources({
     types: ['screen'],
@@ -240,13 +320,16 @@ async function captureFullScreen() {
 
   // Match the primary screen or default to first
   const screenSource = sources.find((s) => s.id.includes('screen:0') || s.name.toLowerCase().includes('entire')) || sources[0];
-  const dataUrl = screenSource.thumbnail.toDataURL();
+  const dataUrl = fastJpeg
+    ? `data:image/jpeg;base64,${screenSource.thumbnail.toJPEG(85).toString('base64')}`
+    : screenSource.thumbnail.toDataURL();
 
   return {
     success: true,
     dataUrl,
     width: targetW,
     height: targetH,
+    preCompressed: fastJpeg,
   };
 }
 
@@ -256,12 +339,53 @@ function getGazeBounds() {
   const display = currentBounds ? screen.getDisplayMatching(currentBounds) : screen.getPrimaryDisplay();
   const workArea = display?.workArea || screen.getPrimaryDisplay().workArea;
 
-  const gazeW = Math.min(680, Math.max(460, Math.round(workArea.width * 0.44)));
-  const gazeH = 220;
+  const gazeW = Math.min(680, Math.max(480, Math.round(workArea.width * 0.44)));
+  const gazeH = 248;
   const gazeX = Math.round(workArea.x + (workArea.width - gazeW) / 2);
   const gazeY = Math.round(workArea.y + 4);
 
   return { x: gazeX, y: gazeY, width: gazeW, height: gazeH };
+}
+
+function applySidePanelWidth(requestedWidth) {
+  const targetW = Math.max(0, Math.min(360, Math.round(Number(requestedWidth) || 0)));
+  if (!win || win.isDestroyed() || isGazeMode || isMinimizedToLogo) {
+    return { ok: true, appliedWidth: appliedSidePanelWidth, deferred: true };
+  }
+
+  const delta = targetW - appliedSidePanelWidth;
+  if (delta === 0) {
+    return { ok: true, appliedWidth: appliedSidePanelWidth };
+  }
+
+  const bounds = win.getBounds();
+  const display = screen.getDisplayMatching(bounds);
+  const workArea = display?.workArea || screen.getPrimaryDisplay().workArea;
+  const minX = workArea.x + 6;
+  const maxRight = workArea.x + workArea.width - 6;
+
+  if (delta > 0) {
+    let nextX = bounds.x - delta;
+    let nextWidth = bounds.width + delta;
+    if (nextX < minX) {
+      nextX = minX;
+    }
+    if (nextX + nextWidth > maxRight) {
+      nextWidth = Math.max(320, maxRight - nextX);
+    }
+    const actualAdded = Math.max(0, nextWidth - bounds.width);
+    appliedSidePanelWidth += actualAdded;
+    win.setBounds({ x: Math.round(nextX), y: bounds.y, width: Math.round(nextWidth), height: bounds.height }, false);
+    return { ok: true, appliedWidth: appliedSidePanelWidth };
+  }
+
+  const shrink = Math.min(appliedSidePanelWidth, Math.abs(delta));
+  const nextWidth = Math.max(320, bounds.width - shrink);
+  const actualRemoved = Math.max(0, bounds.width - nextWidth);
+  const nextX = Math.min(maxRight - nextWidth, bounds.x + actualRemoved);
+  appliedSidePanelWidth = Math.max(0, appliedSidePanelWidth - actualRemoved);
+  win.setBounds({ x: Math.round(nextX), y: bounds.y, width: Math.round(nextWidth), height: bounds.height }, false);
+  return { ok: true, appliedWidth: appliedSidePanelWidth };
 }
 
 function enterGazeMode() {
@@ -272,6 +396,8 @@ function enterGazeMode() {
   if (isGazeMode) return;
 
   preGazeBounds = win.getBounds();
+  preGazeSidePanelWidth = appliedSidePanelWidth;
+  appliedSidePanelWidth = 0;
   isGazeMode = true;
 
   win.setMinimumSize(360, 120);
@@ -291,6 +417,7 @@ function exitGazeMode() {
     y: Math.round(workArea.y + 16),
   };
 
+  appliedSidePanelWidth = preGazeBounds ? preGazeSidePanelWidth : 0;
   win.setMinimumSize(320, 300);
   win.setBounds(targetBounds, true);
   win.webContents.send('gaze-mode-changed', false);
@@ -338,7 +465,9 @@ function restoreFromLogo() {
   };
 
   const currentBounds = win.getBounds();
-  const restoredX = Math.max(10, currentBounds.x - (targetBounds.width - 52));
+  const display = screen.getDisplayMatching(currentBounds);
+  const workArea = display?.workArea || screen.getPrimaryDisplay().workArea;
+  const restoredX = Math.max(workArea.x + 6, currentBounds.x - (targetBounds.width - 52));
   const restoredY = Math.max(10, currentBounds.y);
 
   if (isGazeMode) {
@@ -395,14 +524,22 @@ function secureHandle(channel, handler) {
 
 // ─── WINDOW CREATION ────────────────────────────────────────────────
 function createWindow() {
-  const { width: screenWidth } = screen.getPrimaryDisplay().workAreaSize;
+  const { width: workWidth, x: workX, y: workY } = screen.getPrimaryDisplay().workArea;
+  const defaultHudWidth = 400;
+  const defaultSideDockWidth = 272;
+  const canStartWithDock = workWidth >= defaultHudWidth + defaultSideDockWidth + 32;
+  const initialSideWidth = canStartWithDock ? defaultSideDockWidth : 0;
+  const initialWidth = Math.min(workWidth - 16, defaultHudWidth + initialSideWidth);
+  const initialX = Math.max(workX + 6, workX + workWidth - initialWidth - 20);
+
+  appliedSidePanelWidth = initialSideWidth;
 
   win = new BrowserWindow({
-    width: 400,
+    width: initialWidth,
     height: 520,
     title: "Vivek AI",
-    x: screenWidth - 420,
-    y: 40,
+    x: initialX,
+    y: Math.max(workY + 12, 40),
     frame: false,
     transparent: true,
     hasShadow: false,
@@ -480,13 +617,20 @@ function createWindow() {
   }
 }
 
-app.whenReady().then(() => {
+app.whenReady().then(async () => {
   if (process.platform === 'darwin') {
     app.dock.hide();
   }
 
-  // Hydrate encrypted keys in Main memory once at startup
-  hydrateVaultKeysFromDisk();
+  // Hydrate encrypted keys in Main memory once at startup & pre-warm active AI HTTP/2 socket
+  const startupVault = await runVaultLocked(() => hydrateVaultKeysFromDisk());
+  const startupProvider =
+    (startupVault?.activeProvider && vaultKeys[startupVault.activeProvider] && startupVault.activeProvider) ||
+    PROVIDER_IDS.find((p) => Boolean(vaultKeys[p])) ||
+    'gemini';
+  if (vaultKeys[startupProvider]) {
+    warmupProvider(startupProvider).catch(() => {});
+  }
 
   // Enforce strict Content-Security-Policy on app document responses (connect-src 'self' in Electron)
   const cspHeader = buildContentSecurityPolicy({ isDev: IS_DEV_MODE, allowDirectAiHosts: false });
@@ -699,6 +843,10 @@ secureHandle('toggle-gaze-mode', () => {
 
 secureHandle('get-gaze-mode', () => isGazeMode);
 
+secureHandle('set-side-panel-width', (_event, widthPx) => {
+  return applySidePanelWidth(widthPx);
+});
+
 // Logo mode handlers
 secureHandle('minimize-to-logo', () => {
   minimizeToLogo();
@@ -718,16 +866,16 @@ secureHandle('toggle-minimize-to-logo', () => {
 secureHandle('get-logo-mode', () => isMinimizedToLogo);
 
 // ─── Zero-Key Vault Management ──────────────────────────────────────
-secureHandle('save-api-keys', (_event, payload) => {
-  return saveVaultSettings(payload);
+secureHandle('save-api-keys', async (_event, payload) => {
+  return await saveVaultSettings(payload);
 });
 
-secureHandle('load-api-keys', () => {
-  return loadVaultPublic();
+secureHandle('load-api-keys', async () => {
+  return await loadVaultPublic();
 });
 
-secureHandle('clear-api-key', (_event, providerId) => {
-  return clearVaultProviderKey(providerId);
+secureHandle('clear-api-key', async (_event, providerId) => {
+  return await clearVaultProviderKey(providerId);
 });
 
 // ─── Main-Process AI Proxy (Zero Decrypted Secrets in Renderer) ─────
@@ -774,6 +922,7 @@ secureHandle('ai-stream-start', async (_event, payload = {}) => {
   try {
     const fullText = await streamAIRequestProxy(payload, {
       getStoredKey,
+      getAudioBuffer: getMainAudioBuffer,
       signal: controller.signal,
       onMeta: (meta) => {
         if (win && !win.isDestroyed()) {
@@ -807,6 +956,7 @@ secureHandle('ai-transcribe-snippet', async (_event, payload = {}) => {
   try {
     return await transcribeLiveSnippetProxy(payload, {
       getStoredKey,
+      getAudioBuffer: getMainAudioBuffer,
       signal: controller.signal,
       onPartial: (text) => {
         if (win && !win.isDestroyed()) {
@@ -814,6 +964,29 @@ secureHandle('ai-transcribe-snippet', async (_event, payload = {}) => {
         }
       },
     });
+  } finally {
+    activeAiControllers.delete(requestId);
+  }
+});
+
+secureHandle('ai-suggest-questions', async (_event, payload = {}) => {
+  const requestId = typeof payload?.requestId === 'string' && payload.requestId
+    ? payload.requestId
+    : `sugg-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const controller = new AbortController();
+  activeAiControllers.set(requestId, controller);
+
+  try {
+    const fullText = await streamAIRequestProxy(payload, {
+      getStoredKey,
+      signal: controller.signal,
+    });
+    return { ok: true, fullText };
+  } catch (err) {
+    if (controller.signal.aborted || err?.name === 'AbortError') {
+      return { ok: false, aborted: true, fullText: '' };
+    }
+    return { ok: false, aborted: false, error: err?.message || 'Suggestion request failed', fullText: '' };
   } finally {
     activeAiControllers.delete(requestId);
   }
@@ -852,8 +1025,8 @@ secureHandle('ai-warmup', async (_event, provider = 'gemini') => {
 });
 
 // Screen capture (triggered from renderer button or hotkey)
-secureHandle('capture-screen', async () => {
-  return await captureFullScreen();
+secureHandle('capture-screen', async (_event, options = {}) => {
+  return await captureFullScreen(options);
 });
 
 // Open image in macOS Preview / default viewer
@@ -874,11 +1047,13 @@ secureHandle('open-image-externally', async (_event, dataUrl) => {
   }
 });
 
-// Copy image to macOS clipboard
+// Copy image to macOS clipboard (validated size & MIME)
 secureHandle('copy-image-to-clipboard', (_event, dataUrl) => {
   try {
-    if (!dataUrl) return false;
-    const img = nativeImage.createFromDataURL(dataUrl);
+    const parsed = sanitizeImageDataUrl(dataUrl);
+    if (!parsed) return false;
+    const img = nativeImage.createFromBuffer(parsed.buffer);
+    if (img.isEmpty()) return false;
     clipboard.writeImage(img);
     return true;
   } catch (err) {
@@ -942,13 +1117,25 @@ systemAudioManager.onStatus = (payload) => {
 
 systemAudioManager.onPartialAudio = (payload) => {
   if (win && !win.isDestroyed()) {
-    win.webContents.send('system-audio-partial', payload);
+    const refId = `partial:${payload.utteranceId}:${payload.seq}`;
+    storeMainAudioBuffer(refId, payload.base64, payload.mimeType || 'audio/wav');
+    win.webContents.send('system-audio-partial', {
+      ...payload,
+      base64: '',
+      audioRefId: refId,
+    });
   }
 };
 
 systemAudioManager.onUtterance = (payload) => {
   if (win && !win.isDestroyed()) {
-    win.webContents.send('system-audio-captured', payload);
+    const refId = `utt:${payload.utteranceId}`;
+    storeMainAudioBuffer(refId, payload.base64, payload.mimeType || 'audio/wav');
+    win.webContents.send('system-audio-captured', {
+      ...payload,
+      base64: '',
+      audioRefId: refId,
+    });
   }
 };
 
@@ -957,6 +1144,72 @@ systemAudioManager.onError = (message) => {
     win.webContents.send('system-audio-error', message);
   }
 };
+
+// ─── Tier 2: Deepgram Live Streaming STT Bridge ──────────────────
+systemAudioManager.onPcmFrame = (chunk) => {
+  if (deepgramClient.isActive) {
+    deepgramClient.sendPcmChunk(chunk);
+  }
+};
+
+deepgramClient.onStatus = (payload) => {
+  if (!payload?.connected) {
+    systemAudioManager.streamingSttActive = false;
+  }
+  if (win && !win.isDestroyed()) {
+    win.webContents.send('live-stt-status', payload);
+  }
+};
+
+deepgramClient.onSpeechStarted = (payload) => {
+  if (win && !win.isDestroyed()) {
+    win.webContents.send('system-audio-status', { status: 'speaking', utteranceId: payload?.utteranceId });
+  }
+};
+
+deepgramClient.onInterim = (payload) => {
+  if (win && !win.isDestroyed()) {
+    win.webContents.send('live-stt-interim', payload);
+  }
+};
+
+deepgramClient.onFinal = (payload) => {
+  if (win && !win.isDestroyed()) {
+    win.webContents.send('live-stt-final', payload);
+  }
+};
+
+deepgramClient.onError = (message) => {
+  systemAudioManager.streamingSttActive = false;
+  if (win && !win.isDestroyed()) {
+    win.webContents.send('live-stt-error', message);
+  }
+};
+
+secureHandle('live-stt-start', (_event, { speedProfile = 'instant' } = {}) => {
+  if (!vaultKeys.deepgram) {
+    return { ok: false, configured: false };
+  }
+  const res = deepgramClient.start({ apiKey: vaultKeys.deepgram, speedProfile });
+  return { ...res, configured: true };
+});
+
+secureHandle('live-stt-pcm', (_event, pcmBytes) => {
+  if (!deepgramClient.isActive || !pcmBytes) return false;
+  const buf = Buffer.isBuffer(pcmBytes) ? pcmBytes : Buffer.from(pcmBytes);
+  deepgramClient.sendPcmChunk(buf);
+  return true;
+});
+
+secureHandle('live-stt-stop', () => {
+  deepgramClient.stop();
+  systemAudioManager.streamingSttActive = false;
+  return { ok: true };
+});
+
+secureHandle('live-stt-force-finalize', () => {
+  return { triggered: deepgramClient.forceFinalize() };
+});
 
 secureHandle('list-audio-apps', async () => {
   return await systemAudioManager.listRunningApps();
@@ -972,7 +1225,21 @@ secureHandle('start-system-audio', async (_event, targetApp = 'all') => {
         message: 'Screen & System Audio permission required. Enable Vivek AI / Electron under System Settings -> Screen & System Audio Recording.',
       };
     }
-    return systemAudioManager.start(targetApp);
+    if (vaultKeys.deepgram) {
+      const dgRes = deepgramClient.start({
+        apiKey: vaultKeys.deepgram,
+        speedProfile: systemAudioManager.speedProfile,
+      });
+      systemAudioManager.streamingSttActive = Boolean(dgRes.ok);
+    } else {
+      systemAudioManager.streamingSttActive = false;
+    }
+    const startRes = systemAudioManager.start(targetApp);
+    if (!startRes?.success) {
+      deepgramClient.stop();
+      systemAudioManager.streamingSttActive = false;
+    }
+    return { ...startRes, streamingSttActive: systemAudioManager.streamingSttActive };
   }
   // Windows & Linux use Chromium/Electron getDisplayMedia WASAPI loopback in renderer
   return {
@@ -987,16 +1254,28 @@ secureHandle('start-system-audio', async (_event, targetApp = 'all') => {
 });
 
 secureHandle('stop-system-audio', () => {
+  deepgramClient.stop();
+  systemAudioManager.streamingSttActive = false;
   systemAudioManager.stop();
   return { success: true };
 });
 
 secureHandle('force-system-audio-trigger', () => {
+  if (deepgramClient.isActive) {
+    return { triggered: deepgramClient.forceFinalize() };
+  }
   return { triggered: systemAudioManager.forceTriggerNow() };
 });
 
 secureHandle('set-audio-vad-config', (_event, config) => {
+  if (config?.speedProfile) {
+    deepgramClient.configureSpeedProfile(config.speedProfile);
+  }
   return systemAudioManager.setVadConfig(config || {});
+});
+
+secureHandle('set-audio-endpoint-hint', (_event, payload = {}) => {
+  return { updated: systemAudioManager.setQuickEndpointHint(payload.utteranceId, Boolean(payload.isCompleteQuestion)) };
 });
 
 // ─── Resume PDF / DOCX / TXT Extraction ───────────────────────────
@@ -1034,6 +1313,7 @@ secureHandle('set-window-opacity', (_event, opacity) => {
 app.on('will-quit', () => {
   globalShortcut.unregisterAll();
   abortAllActiveAiRequests();
+  deepgramClient.stop();
   systemAudioManager.stop();
   for (const tmpFile of tempFilesToCleanup) {
     try {

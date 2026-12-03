@@ -11,6 +11,17 @@ import {
   RESPONSE_TONE_OPTIONS,
 } from '../ai';
 import { isMacPlatform } from '../utils/platform';
+import { formatResponseSeconds } from '../utils/timeFormat';
+import { buildSectionSavePayload, getSectionDirtyState } from '../utils/settingsSections';
+import {
+  DEFAULT_ANSWER_BOX_WIDTH,
+  DEFAULT_ANSWER_BOX_MAX_HEIGHT,
+  MIN_ANSWER_BOX_WIDTH,
+  MAX_ANSWER_BOX_WIDTH,
+  MIN_ANSWER_BOX_MAX_HEIGHT,
+  MAX_ANSWER_BOX_MAX_HEIGHT,
+  computeAnswerBoxStyleVars,
+} from '../utils/answerBoxLayout';
 
 const OPACITY_PRESETS = [
   { label: '🌟 25%', value: 25, desc: 'Barely visible' },
@@ -52,14 +63,44 @@ function shouldAutoScanKey(cleanKey, targetProvider) {
   return /^(AIza|AQ\.)[0-9A-Za-z._-]{25,}$/.test(cleanKey);
 }
 
+function compactModelEntry(m, available = true) {
+  if (!m || !m.id) return null;
+  const base = {
+    id: m.id,
+    provider: m.provider || 'gemini',
+    shortName: m.shortName || m.id,
+    fullName: m.fullName || m.id,
+    desc: m.desc || '',
+  };
+  if (available) {
+    if (typeof m.latencyMs === 'number') base.latencyMs = m.latencyMs;
+    return base;
+  }
+  return {
+    ...base,
+    error: m.error || 'Connection failed',
+    statusCode: typeof m.statusCode === 'number' ? m.statusCode : null,
+    ...(typeof m.latencyMs === 'number' ? { latencyMs: m.latencyMs } : {}),
+  };
+}
+
 export default function SettingsView({
+  isReady = false,
   currentProvider = 'gemini',
   savedHasKeys = { gemini: false, openai: false, claude: false },
   savedKeyHints = { gemini: '', openai: '', claude: '' },
+  savedHasDeepgramKey = false,
+  savedDeepgramKeyHint = '',
+  onSaveDeepgramKey,
+  onClearDeepgramKey,
   currentModel = '',
   currentVertexai = false,
   savedModelsByProvider = PROVIDER_MODELS,
+  savedUnavailableByProvider = { gemini: [], openai: [], claude: [] },
   currentOpacity = 82,
+  currentResponseOpacity = 82,
+  currentAnswerBoxWidth = DEFAULT_ANSWER_BOX_WIDTH,
+  currentAnswerBoxMaxHeight = DEFAULT_ANSWER_BOX_MAX_HEIGHT,
   currentResume = '',
   currentResumeFileName = '',
   currentJobDescription = '',
@@ -69,28 +110,46 @@ export default function SettingsView({
   currentResponseTone = 'natural',
   currentCustomInstructions = '',
   onOpacityChange,
+  onResponseOpacityChange,
+  onAnswerBoxDimensionsChange,
   onClearProviderKey,
-  onSave,
+  onSaveSection,
+  onBackToChat,
 }) {
   const initialProvider = PROVIDERS.some((p) => p.id === currentProvider) ? currentProvider : 'gemini';
+  const initialUnavailableByProvider = {
+    gemini: Array.isArray(savedUnavailableByProvider?.gemini) ? savedUnavailableByProvider.gemini : [],
+    openai: Array.isArray(savedUnavailableByProvider?.openai) ? savedUnavailableByProvider.openai : [],
+    claude: Array.isArray(savedUnavailableByProvider?.claude) ? savedUnavailableByProvider.claude : [],
+  };
+  const resolveInitialModels = (p) => {
+    const savedList = savedModelsByProvider?.[p];
+    if (Array.isArray(savedList) && (savedList.length > 0 || initialUnavailableByProvider[p].length > 0)) {
+      return savedList;
+    }
+    return PROVIDER_MODELS[p];
+  };
   const initialModelsByProvider = {
-    gemini:
-      Array.isArray(savedModelsByProvider?.gemini) && savedModelsByProvider.gemini.length > 0
-        ? savedModelsByProvider.gemini
-        : PROVIDER_MODELS.gemini,
-    openai:
-      Array.isArray(savedModelsByProvider?.openai) && savedModelsByProvider.openai.length > 0
-        ? savedModelsByProvider.openai
-        : PROVIDER_MODELS.openai,
-    claude:
-      Array.isArray(savedModelsByProvider?.claude) && savedModelsByProvider.claude.length > 0
-        ? savedModelsByProvider.claude
-        : PROVIDER_MODELS.claude,
+    gemini: resolveInitialModels('gemini'),
+    openai: resolveInitialModels('openai'),
+    claude: resolveInitialModels('claude'),
   };
   const initialScannedByProvider = {
-    gemini: Boolean(savedHasKeys?.gemini && initialModelsByProvider.gemini.some((m) => typeof m.latencyMs === 'number')),
-    openai: Boolean(savedHasKeys?.openai && initialModelsByProvider.openai.some((m) => typeof m.latencyMs === 'number')),
-    claude: Boolean(savedHasKeys?.claude && initialModelsByProvider.claude.some((m) => typeof m.latencyMs === 'number')),
+    gemini: Boolean(
+      savedHasKeys?.gemini &&
+        (initialModelsByProvider.gemini.some((m) => typeof m.latencyMs === 'number') ||
+          initialUnavailableByProvider.gemini.length > 0)
+    ),
+    openai: Boolean(
+      savedHasKeys?.openai &&
+        (initialModelsByProvider.openai.some((m) => typeof m.latencyMs === 'number') ||
+          initialUnavailableByProvider.openai.length > 0)
+    ),
+    claude: Boolean(
+      savedHasKeys?.claude &&
+        (initialModelsByProvider.claude.some((m) => typeof m.latencyMs === 'number') ||
+          initialUnavailableByProvider.claude.length > 0)
+    ),
   };
 
   const [provider, setProvider] = useState(initialProvider);
@@ -100,8 +159,11 @@ export default function SettingsView({
     openai: '',
     claude: '',
   });
+  const [deepgramDraftKey, setDeepgramDraftKey] = useState('');
+  const [savingDeepgram, setSavingDeepgram] = useState(false);
+  const [deepgramFeedback, setDeepgramFeedback] = useState(null);
   const [modelsByProvider, setModelsByProvider] = useState(initialModelsByProvider);
-  const [selectedModelByProvider, setSelectedModelByProvider] = useState({
+  const initialSelectedModels = {
     gemini:
       initialProvider === 'gemini' && currentModel
         ? currentModel
@@ -114,22 +176,22 @@ export default function SettingsView({
       initialProvider === 'claude' && currentModel
         ? currentModel
         : pickPreferredModel(initialModelsByProvider.claude, 'claude'),
-  });
+  };
+  const [selectedModelByProvider, setSelectedModelByProvider] = useState(initialSelectedModels);
   const [vertexaiByProvider, setVertexaiByProvider] = useState({
     gemini: Boolean(currentVertexai),
     openai: false,
     claude: false,
   });
-  const [unavailableByProvider, setUnavailableByProvider] = useState({
-    gemini: [],
-    openai: [],
-    claude: [],
-  });
+  const [unavailableByProvider, setUnavailableByProvider] = useState(initialUnavailableByProvider);
   const [scannedByProvider, setScannedByProvider] = useState(initialScannedByProvider);
   const [scanProgress, setScanProgress] = useState(null);
-  const [showUnavailable, setShowUnavailable] = useState(false);
+  const [modelFilterTab, setModelFilterTab] = useState('selected'); // 'selected' | 'available' | 'unavailable'
 
   const [opacity, setOpacity] = useState(currentOpacity);
+  const [responseOpacity, setResponseOpacity] = useState(currentResponseOpacity);
+  const [answerBoxWidth, setAnswerBoxWidth] = useState(currentAnswerBoxWidth);
+  const [answerBoxMaxHeight, setAnswerBoxMaxHeight] = useState(currentAnswerBoxMaxHeight);
   const [resume, setResume] = useState(currentResume || '');
   const [resumeFileName, setResumeFileName] = useState(currentResumeFileName || '');
   const [resumePages, setResumePages] = useState(null);
@@ -147,7 +209,32 @@ export default function SettingsView({
   const [activeNav, setActiveNav] = useState('sec-pdf');
   const [pdfFeedback, setPdfFeedback] = useState(null);
   const [apiFeedback, setApiFeedback] = useState(null);
-  const [saveFeedback, setSaveFeedback] = useState(null);
+  const [sectionFeedback, setSectionFeedback] = useState({
+    pdf: null,
+    role: null,
+    api: null,
+    tuning: null,
+    display: null,
+  });
+  const [savingSection, setSavingSection] = useState(null);
+  const [hasPendingScanChanges, setHasPendingScanChanges] = useState(false);
+  const [savedSnapshot, setSavedSnapshot] = useState(() => ({
+    resume: currentResume || '',
+    resumeFileName: currentResumeFileName || '',
+    jobDescription: currentJobDescription || '',
+    provider: initialProvider,
+    model: initialSelectedModels[initialProvider] || '',
+    vertexai: Boolean(currentVertexai),
+    interviewMode: currentInterviewMode || 'quick',
+    latencyMode: currentLatencyMode || 'instant',
+    responseLength: currentResponseLength || 'concise',
+    responseTone: currentResponseTone || 'natural',
+    customInstructions: currentCustomInstructions || '',
+    opacity: currentOpacity,
+    responseOpacity: currentResponseOpacity,
+    answerBoxWidth: currentAnswerBoxWidth,
+    answerBoxMaxHeight: currentAnswerBoxMaxHeight,
+  }));
 
   const fileInputRef = useRef(null);
   const scrollContainerRef = useRef(null);
@@ -169,10 +256,62 @@ export default function SettingsView({
   const storedKeyHint = savedKeyHints?.[provider] || '';
   const hasConfiguredActiveKey = Boolean(cleanDraftKey || hasStoredKey);
 
-  const availableModels = modelsByProvider[provider] || PROVIDER_MODELS[provider] || [];
+  const availableModels = modelsByProvider[provider] ?? PROVIDER_MODELS[provider] ?? [];
   const unavailableModels = unavailableByProvider[provider] || [];
   const model = selectedModelByProvider[provider] || availableModels[0]?.id || '';
+  const selectedModelObj = availableModels.find((m) => m.id === model) || null;
+  const savedModelIdForProvider =
+    provider === savedSnapshot.provider && savedHasKeys?.[provider] ? savedSnapshot.model : '';
+  const savedModelObj = savedModelIdForProvider
+    ? availableModels.find((m) => m.id === savedModelIdForProvider) || {
+        id: savedModelIdForProvider,
+        fullName: savedModelIdForProvider,
+        shortName: savedModelIdForProvider,
+      }
+    : null;
+  const isSelectedSaved = Boolean(
+    selectedModelObj &&
+      savedModelIdForProvider &&
+      selectedModelObj.id === savedModelIdForProvider
+  );
   const hasScanned = Boolean(scannedByProvider[provider]);
+  const dirty = getSectionDirtyState(
+    {
+      resume,
+      resumeFileName,
+      jobDescription,
+      cleanDraftKey,
+      provider,
+      model,
+      vertexai: Boolean(vertexaiByProvider[provider]),
+      hasPendingScanChanges,
+      interviewMode,
+      latencyMode,
+      responseLength,
+      responseTone,
+      customInstructions,
+      opacity,
+      responseOpacity,
+      answerBoxWidth,
+      answerBoxMaxHeight,
+    },
+    savedSnapshot
+  );
+  const unsavedSectionNames = [
+    dirty.pdf ? 'Resume PDF' : null,
+    dirty.role && !dirty.pdf
+      ? 'Role & Bio'
+      : dirty.role && dirty.pdf && jobDescription !== savedSnapshot.jobDescription
+      ? 'Target Role'
+      : null,
+    dirty.api ? `${activeProviderMeta.shortLabel} & Model` : null,
+    dirty.tuning ? 'AI Tuning' : null,
+    dirty.display ? 'Display' : null,
+  ].filter(Boolean);
+
+  const setFeedbackForSection = (sectionId, feedback) => {
+    setSectionFeedback((prev) => ({ ...prev, [sectionId]: feedback }));
+  };
 
   const scrollToSection = (sectionId) => {
     setActiveNav(sectionId);
@@ -185,12 +324,51 @@ export default function SettingsView({
   const handleSliderChange = (e) => {
     const val = Number(e.target.value);
     setOpacity(val);
+    setFeedbackForSection('display', null);
     if (onOpacityChange) onOpacityChange(val);
   };
 
   const handlePresetClick = (val) => {
     setOpacity(val);
+    setFeedbackForSection('display', null);
     if (onOpacityChange) onOpacityChange(val);
+  };
+
+  const handleResponseSliderChange = (e) => {
+    const val = Number(e.target.value);
+    setResponseOpacity(val);
+    setFeedbackForSection('display', null);
+    if (onResponseOpacityChange) onResponseOpacityChange(val);
+  };
+
+  const handleResponsePresetClick = (val) => {
+    setResponseOpacity(val);
+    setFeedbackForSection('display', null);
+    if (onResponseOpacityChange) onResponseOpacityChange(val);
+  };
+
+  const handleBoxWidthChange = (val) => {
+    const next = Number(val);
+    setAnswerBoxWidth(next);
+    setFeedbackForSection('display', null);
+    onAnswerBoxDimensionsChange?.({ widthPct: next, maxHeightPx: answerBoxMaxHeight });
+  };
+
+  const handleBoxHeightChange = (val) => {
+    const next = Number(val);
+    setAnswerBoxMaxHeight(next);
+    setFeedbackForSection('display', null);
+    onAnswerBoxDimensionsChange?.({ widthPct: answerBoxWidth, maxHeightPx: next });
+  };
+
+  const handleResetBoxDimensions = () => {
+    setAnswerBoxWidth(DEFAULT_ANSWER_BOX_WIDTH);
+    setAnswerBoxMaxHeight(DEFAULT_ANSWER_BOX_MAX_HEIGHT);
+    setFeedbackForSection('display', null);
+    onAnswerBoxDimensionsChange?.({
+      widthPct: DEFAULT_ANSWER_BOX_WIDTH,
+      maxHeightPx: DEFAULT_ANSWER_BOX_MAX_HEIGHT,
+    });
   };
 
   const applyExtractedResume = (res) => {
@@ -200,6 +378,7 @@ export default function SettingsView({
       setResume(res.text);
       setResumeFileName(res.fileName || 'resume.pdf');
       setResumePages(res.pages || null);
+      setFeedbackForSection('pdf', null);
       setPdfFeedback({
         type: 'success',
         message: `Loaded "${res.fileName}"${res.pages ? ` (${res.pages} page${res.pages > 1 ? 's' : ''})` : ''} · ${res.text.length.toLocaleString()} chars ready for AI`,
@@ -278,6 +457,7 @@ export default function SettingsView({
     setResumeFileName('');
     setResumePages(null);
     setPdfFeedback(null);
+    setFeedbackForSection('pdf', null);
   };
 
   const runModelScan = useCallback(
@@ -311,7 +491,13 @@ export default function SettingsView({
 
       setIsValidating(true);
       setApiFeedback(null);
-      setScanProgress({ completed: 0, total: 0, availableCount: 0 });
+      setScanProgress({
+        completed: 0,
+        total: 0,
+        availableCount: 0,
+        unavailableCount: 0,
+        currentModelId: '',
+      });
 
       try {
         const check = await discoverAndTestModels(clean, {
@@ -333,17 +519,23 @@ export default function SettingsView({
         setScanProgress(null);
 
         if (check.ok && check.availableModels.length > 0) {
-          const foundAvailable = check.availableModels;
-          const foundUnavailable = check.unavailableModels || [];
+          const foundAvailable = check.availableModels
+            .map((m) => compactModelEntry(m, true))
+            .filter(Boolean);
+          const foundUnavailable = (check.unavailableModels || [])
+            .map((u) => compactModelEntry(u, false))
+            .filter(Boolean);
           const isVertex = Boolean(check.vertexai);
 
           setModelsByProvider((prev) => ({ ...prev, [targetProvider]: foundAvailable }));
           setUnavailableByProvider((prev) => ({ ...prev, [targetProvider]: foundUnavailable }));
           setVertexaiByProvider((prev) => ({ ...prev, [targetProvider]: isVertex }));
           setScannedByProvider((prev) => ({ ...prev, [targetProvider]: true }));
+          setModelFilterTab('selected');
           if (clean) {
             lastScannedKeysRef.current[targetProvider] = clean;
           }
+          setHasPendingScanChanges(true);
 
           let resolvedModel = selectedModelByProvider[targetProvider];
           if (!foundAvailable.some((m) => m.id === resolvedModel)) {
@@ -353,10 +545,10 @@ export default function SettingsView({
 
           setApiFeedback({
             type: 'success',
-            message: `Connected to ${targetMeta.shortLabel}${isVertex ? ' (Vertex AI)' : ''}! ${
+            message: `Connected to ${targetMeta.shortLabel}${isVertex ? ' (Vertex AI)' : ''}: ${
               foundAvailable.length
-            } model${foundAvailable.length === 1 ? '' : 's'} available${
-              foundUnavailable.length ? ` · ${foundUnavailable.length} unavailable` : ''
+            } available · ${foundUnavailable.length} unavailable${
+              foundUnavailable.length === 0 ? ' (all tested models ready)' : ''
             }.`,
           });
 
@@ -370,13 +562,35 @@ export default function SettingsView({
           };
         }
 
-        setUnavailableByProvider((prev) => ({ ...prev, [targetProvider]: check.unavailableModels || [] }));
-        setScannedByProvider((prev) => ({ ...prev, [targetProvider]: true }));
+        const foundUnavailable = (check.unavailableModels || [])
+          .map((u) => compactModelEntry(u, false))
+          .filter(Boolean);
+        const testedAnyModel =
+          (Array.isArray(check.allTested) && check.allTested.length > 0) || foundUnavailable.length > 0;
+
+        if (testedAnyModel) {
+          setModelsByProvider((prev) => ({ ...prev, [targetProvider]: [] }));
+          setUnavailableByProvider((prev) => ({ ...prev, [targetProvider]: foundUnavailable }));
+          setScannedByProvider((prev) => ({ ...prev, [targetProvider]: true }));
+        } else {
+          setModelsByProvider((prev) => ({ ...prev, [targetProvider]: PROVIDER_MODELS[targetProvider] }));
+          setUnavailableByProvider((prev) => ({ ...prev, [targetProvider]: [] }));
+          setScannedByProvider((prev) => ({ ...prev, [targetProvider]: false }));
+        }
+        setModelFilterTab(testedAnyModel ? 'unavailable' : 'selected');
         setApiFeedback({
           type: 'error',
-          message: check.error || `No usable ${targetMeta.shortLabel} models connected with this API key.`,
+          message: testedAnyModel
+            ? `0 models available · ${foundUnavailable.length} failed to connect (${
+                check.error || 'see details below'
+              }).`
+            : check.error || `No usable ${targetMeta.shortLabel} models connected with this API key.`,
         });
-        return { ok: false, error: check.error };
+        return {
+          ok: false,
+          error: check.error,
+          unavailableModels: foundUnavailable,
+        };
       } catch (err) {
         if (controller.signal.aborted || err?.name === 'AbortError') {
           return { ok: false, aborted: true };
@@ -404,8 +618,8 @@ export default function SettingsView({
     setIsValidating(false);
     setScanProgress(null);
     setApiFeedback(null);
-    setSaveFeedback(null);
-    setShowUnavailable(false);
+    setFeedbackForSection('api', null);
+    setModelFilterTab('selected');
     setProvider(nextProvider);
   };
 
@@ -418,13 +632,13 @@ export default function SettingsView({
     if (detected && detected !== provider) {
       setProvider(detected);
       setDraftKeysByProvider((prev) => ({ ...prev, [detected]: nextVal }));
-      setShowUnavailable(false);
+      setModelFilterTab('selected');
     } else {
       setDraftKeysByProvider((prev) => ({ ...prev, [provider]: nextVal }));
     }
 
     setApiFeedback(null);
-    setSaveFeedback(null);
+    setFeedbackForSection('api', null);
 
     if (autoScanTimerRef.current) {
       clearTimeout(autoScanTimerRef.current);
@@ -449,8 +663,12 @@ export default function SettingsView({
   const handleRemoveStoredKey = async () => {
     setDraftKeysByProvider((prev) => ({ ...prev, [provider]: '' }));
     lastScannedKeysRef.current[provider] = '';
+    setModelsByProvider((prev) => ({ ...prev, [provider]: PROVIDER_MODELS[provider] }));
     setScannedByProvider((prev) => ({ ...prev, [provider]: false }));
     setUnavailableByProvider((prev) => ({ ...prev, [provider]: [] }));
+    setModelFilterTab('selected');
+    setHasPendingScanChanges(false);
+    setFeedbackForSection('api', null);
     if (onClearProviderKey) {
       await onClearProviderKey(provider);
     }
@@ -460,19 +678,80 @@ export default function SettingsView({
     });
   };
 
-  const handleSave = async () => {
+  const handleSavePdfSection = async () => {
+    if (!onSaveSection) return;
+    setSavingSection('pdf');
+    setFeedbackForSection('pdf', null);
+    try {
+      const payload = buildSectionSavePayload('pdf', { resume, resumeFileName });
+      const res = await onSaveSection('pdf', payload);
+      if (res?.ok !== false) {
+        setSavedSnapshot((prev) => ({
+          ...prev,
+          resume: payload.resume,
+          resumeFileName: payload.resumeFileName,
+        }));
+        setFeedbackForSection('pdf', {
+          type: 'success',
+          message: payload.resume.trim()
+            ? `Saved resume${payload.resumeFileName ? ` (${payload.resumeFileName})` : ''} only!`
+            : 'Cleared saved resume.',
+        });
+      } else {
+        setFeedbackForSection('pdf', { type: 'error', message: res?.error || 'Failed to save resume.' });
+      }
+    } catch (err) {
+      setFeedbackForSection('pdf', { type: 'error', message: err?.message || 'Failed to save resume.' });
+    } finally {
+      setSavingSection(null);
+    }
+  };
+
+  const handleSaveRoleSection = async () => {
+    if (!onSaveSection) return;
+    setSavingSection('role');
+    setFeedbackForSection('role', null);
+    try {
+      const payload = buildSectionSavePayload('role', { resume, resumeFileName, jobDescription });
+      const res = await onSaveSection('role', payload);
+      if (res?.ok !== false) {
+        setSavedSnapshot((prev) => ({
+          ...prev,
+          resume: payload.resume,
+          resumeFileName: payload.resumeFileName,
+          jobDescription: payload.jobDescription,
+        }));
+        setFeedbackForSection('role', {
+          type: 'success',
+          message: 'Saved resume text & target role!',
+        });
+      } else {
+        setFeedbackForSection('role', { type: 'error', message: res?.error || 'Failed to save role & summary.' });
+      }
+    } catch (err) {
+      setFeedbackForSection('role', { type: 'error', message: err?.message || 'Failed to save role & summary.' });
+    } finally {
+      setSavingSection(null);
+    }
+  };
+
+  const handleSaveApiSection = async () => {
+    if (!onSaveSection) return;
     const clean = cleanDraftKey;
     const targetProvider = (clean && detectProviderFromKey(clean)) || provider;
     const targetHasStored = Boolean(savedHasKeys?.[targetProvider]);
+    const targetMeta = PROVIDERS.find((p) => p.id === targetProvider) || PROVIDERS[0];
 
     if (!clean && !targetHasStored) {
-      setSaveFeedback({
+      setFeedbackForSection('api', {
         type: 'error',
-        message: `Please configure your ${activeProviderMeta.shortLabel} API key before saving.`,
+        message: `Please enter a ${targetMeta.shortLabel} API key before saving.`,
       });
-      scrollToSection('sec-api');
       return;
     }
+
+    setSavingSection('api');
+    setFeedbackForSection('api', null);
 
     const newProviderKeys = {};
     for (const p of ['gemini', 'openai', 'claude']) {
@@ -487,63 +766,148 @@ export default function SettingsView({
     const currentProviderModel =
       selectedModelByProvider[targetProvider] || pickPreferredModel(currentProviderModels, targetProvider);
 
-    const savePayload = {
-      provider: targetProvider,
-      newApiKey: clean || '',
-      newProviderKeys,
-      useStoredKey: !clean && targetHasStored,
-      model: currentProviderModel,
-      vertexai: Boolean(vertexaiByProvider[targetProvider]),
-      availableModels: currentProviderModels,
-      availableModelsByProvider: modelsByProvider,
-      opacity,
-      resume,
-      resumeFileName,
-      jobDescription,
-      interviewMode,
-      latencyMode,
-      responseLength,
-      responseTone,
-      customInstructions,
-    };
+    let resolvedProvider = targetProvider;
+    let resolvedModel = currentProviderModel;
+    let resolvedVertexai = Boolean(vertexaiByProvider[targetProvider]);
+    let resolvedModels = currentProviderModels;
+    let resolvedAvailableByProvider = modelsByProvider;
+    let resolvedUnavailableByProvider = unavailableByProvider;
 
-    // Fast save if keeping existing Vault key OR if new key was already verified by model scan
-    if (!clean || clean === lastScannedKeysRef.current[targetProvider]) {
-      setSaveFeedback({ type: 'success', message: 'All settings & candidate profile saved!' });
-      setTimeout(() => {
-        onSave(savePayload);
-      }, 280);
-      return;
-    }
-
-    setSaveFeedback(null);
-    const check = await runModelScan(clean, targetProvider);
-    if (check.aborted) return;
-
-    if (check.ok) {
-      const resolvedProvider = check.provider || targetProvider;
-      const resolvedModel = check.modelId || currentProviderModel;
-      const resolvedModels = check.availableModels || currentProviderModels;
-      savePayload.provider = resolvedProvider;
-      savePayload.model = resolvedModel;
-      savePayload.vertexai = Boolean(check.vertexai);
-      savePayload.availableModels = resolvedModels;
-      savePayload.availableModelsByProvider = {
+    if (clean && clean !== lastScannedKeysRef.current[targetProvider]) {
+      const check = await runModelScan(clean, targetProvider);
+      if (check.aborted) {
+        setSavingSection(null);
+        return;
+      }
+      if (!check.ok) {
+        setSavingSection(null);
+        setFeedbackForSection('api', {
+          type: 'error',
+          message: check.error || 'API key verification failed — check the errors above.',
+        });
+        return;
+      }
+      resolvedProvider = check.provider || targetProvider;
+      resolvedModel = check.modelId || currentProviderModel;
+      resolvedVertexai = Boolean(check.vertexai);
+      resolvedModels = check.availableModels || currentProviderModels;
+      resolvedAvailableByProvider = {
         ...modelsByProvider,
         [resolvedProvider]: resolvedModels,
       };
-      const modelLabel =
-        resolvedModels.find((m) => m.id === resolvedModel)?.shortName || resolvedModel;
-      setSaveFeedback({
-        type: 'success',
-        message: `Connected (${modelLabel} · ${resolvedModels.length} ready) & saved!`,
+      resolvedUnavailableByProvider = {
+        ...unavailableByProvider,
+        [resolvedProvider]: check.unavailableModels || [],
+      };
+    }
+
+    try {
+      const savePayload = buildSectionSavePayload('api', {
+        provider: resolvedProvider,
+        newApiKey: clean || '',
+        newProviderKeys,
+        useStoredKey: !clean && targetHasStored,
+        model: resolvedModel,
+        vertexai: resolvedVertexai,
+        availableModels: resolvedModels,
+        availableModelsByProvider: resolvedAvailableByProvider,
+        unavailableModelsByProvider: resolvedUnavailableByProvider,
       });
-      setTimeout(() => {
-        onSave(savePayload);
-      }, 420);
-    } else {
-      setSaveFeedback({ type: 'error', message: 'API key check failed — see AI & Key section.' });
-      scrollToSection('sec-api');
+
+      const res = await onSaveSection('api', savePayload);
+      if (res?.ok !== false) {
+        const resolvedMeta = PROVIDERS.find((p) => p.id === resolvedProvider) || targetMeta;
+        const modelLabel = resolvedModels.find((m) => m.id === resolvedModel)?.shortName || resolvedModel;
+        setDraftKeysByProvider((prev) => ({ ...prev, [resolvedProvider]: '' }));
+        lastScannedKeysRef.current[resolvedProvider] = '';
+        setHasPendingScanChanges(false);
+        setSavedSnapshot((prev) => ({
+          ...prev,
+          provider: resolvedProvider,
+          model: resolvedModel,
+          vertexai: resolvedVertexai,
+        }));
+        setFeedbackForSection('api', {
+          type: 'success',
+          message: `Saved ${resolvedMeta.shortLabel} (${modelLabel}) to OS Vault!`,
+        });
+      } else {
+        setFeedbackForSection('api', { type: 'error', message: res?.error || 'Failed to save API settings.' });
+      }
+    } catch (err) {
+      setFeedbackForSection('api', { type: 'error', message: err?.message || 'Failed to save API settings.' });
+    } finally {
+      setSavingSection(null);
+    }
+  };
+
+  const handleSaveTuningSection = async () => {
+    if (!onSaveSection) return;
+    setSavingSection('tuning');
+    setFeedbackForSection('tuning', null);
+    try {
+      const payload = buildSectionSavePayload('tuning', {
+        interviewMode,
+        latencyMode,
+        responseLength,
+        responseTone,
+        customInstructions,
+      });
+      const res = await onSaveSection('tuning', payload);
+      if (res?.ok !== false) {
+        setSavedSnapshot((prev) => ({
+          ...prev,
+          interviewMode: payload.interviewMode,
+          latencyMode: payload.latencyMode,
+          responseLength: payload.responseLength,
+          responseTone: payload.responseTone,
+          customInstructions: payload.customInstructions,
+        }));
+        setFeedbackForSection('tuning', {
+          type: 'success',
+          message: 'Saved AI response tuning!',
+        });
+      } else {
+        setFeedbackForSection('tuning', { type: 'error', message: res?.error || 'Failed to save AI tuning.' });
+      }
+    } catch (err) {
+      setFeedbackForSection('tuning', { type: 'error', message: err?.message || 'Failed to save AI tuning.' });
+    } finally {
+      setSavingSection(null);
+    }
+  };
+
+  const handleSaveDisplaySection = async () => {
+    if (!onSaveSection) return;
+    setSavingSection('display');
+    setFeedbackForSection('display', null);
+    try {
+      const payload = buildSectionSavePayload('display', {
+        opacity,
+        responseOpacity,
+        answerBoxWidth,
+        answerBoxMaxHeight,
+      });
+      const res = await onSaveSection('display', payload);
+      if (res?.ok !== false) {
+        setSavedSnapshot((prev) => ({
+          ...prev,
+          opacity: payload.opacity,
+          responseOpacity: payload.responseOpacity,
+          answerBoxWidth: payload.answerBoxWidth,
+          answerBoxMaxHeight: payload.answerBoxMaxHeight,
+        }));
+        setFeedbackForSection('display', {
+          type: 'success',
+          message: `Saved display (Outer ${payload.opacity}% · Ans ${payload.responseOpacity}% · Box ${payload.answerBoxWidth}% ${payload.answerBoxMaxHeight > 0 ? `× ${payload.answerBoxMaxHeight}px` : 'Auto'})!`,
+        });
+      } else {
+        setFeedbackForSection('display', { type: 'error', message: res?.error || 'Failed to save display settings.' });
+      }
+    } catch (err) {
+      setFeedbackForSection('display', { type: 'error', message: err?.message || 'Failed to save display settings.' });
+    } finally {
+      setSavingSection(null);
     }
   };
 
@@ -655,6 +1019,29 @@ export default function SettingsView({
               {pdfFeedback.message}
             </div>
           )}
+
+          <div className="section-save-bar">
+            <span className={`section-save-status ${dirty.pdf ? 'status-dirty' : ''}`}>
+              {dirty.pdf ? '● Unsaved resume changes' : hasResumeLoaded ? '✓ Resume saved' : 'Ready to upload'}
+            </span>
+            <button
+              type="button"
+              className={`btn-section-save ${dirty.pdf ? 'btn-section-save-dirty' : ''}`}
+              onClick={handleSavePdfSection}
+              disabled={savingSection === 'pdf' || isExtractingPdf}
+            >
+              {savingSection === 'pdf' ? 'Saving...' : '💾 Save Resume'}
+            </button>
+          </div>
+          {sectionFeedback.pdf && (
+            <div
+              className={`settings-inline-alert ${
+                sectionFeedback.pdf.type === 'success' ? 'alert-success' : 'alert-error'
+              }`}
+            >
+              {sectionFeedback.pdf.message}
+            </div>
+          )}
         </section>
 
         {/* ═══════════════════════════════════════════════════════════
@@ -682,7 +1069,10 @@ export default function SettingsView({
             className="context-textarea"
             rows={4}
             value={resume}
-            onChange={(e) => setResume(e.target.value)}
+            onChange={(e) => {
+              setResume(e.target.value);
+              setFeedbackForSection('role', null);
+            }}
             placeholder="Your uploaded PDF text appears here automatically — or paste your skills, projects & impact metrics..."
           />
 
@@ -694,9 +1084,35 @@ export default function SettingsView({
             className="context-textarea"
             rows={3}
             value={jobDescription}
-            onChange={(e) => setJobDescription(e.target.value)}
+            onChange={(e) => {
+              setJobDescription(e.target.value);
+              setFeedbackForSection('role', null);
+            }}
             placeholder="e.g. Senior Full-Stack Engineer (React, Node.js, Distributed Systems) — paste JD requirements..."
           />
+
+          <div className="section-save-bar">
+            <span className={`section-save-status ${dirty.role ? 'status-dirty' : ''}`}>
+              {dirty.role ? '● Unsaved summary / role changes' : '✓ Role & bio saved'}
+            </span>
+            <button
+              type="button"
+              className={`btn-section-save ${dirty.role ? 'btn-section-save-dirty' : ''}`}
+              onClick={handleSaveRoleSection}
+              disabled={savingSection === 'role'}
+            >
+              {savingSection === 'role' ? 'Saving...' : '💾 Save Role & Summary'}
+            </button>
+          </div>
+          {sectionFeedback.role && (
+            <div
+              className={`settings-inline-alert ${
+                sectionFeedback.role.type === 'success' ? 'alert-success' : 'alert-error'
+              }`}
+            >
+              {sectionFeedback.role.message}
+            </div>
+          )}
         </section>
 
         {/* ═══════════════════════════════════════════════════════════
@@ -784,8 +1200,13 @@ export default function SettingsView({
                   ? `Paste new ${activeProviderMeta.shortLabel} key only to replace (${storedKeyHint || 'saved'})`
                   : activeProviderMeta.keyPlaceholder
               }
-              onKeyDown={(e) => e.key === 'Enter' && !isValidating && handleSave()}
-              disabled={isValidating}
+              onKeyDown={(e) =>
+                e.key === 'Enter' &&
+                !isValidating &&
+                savingSection !== 'api' &&
+                handleSaveApiSection()
+              }
+              disabled={isValidating || savingSection === 'api'}
             />
             <button
               type="button"
@@ -822,92 +1243,356 @@ export default function SettingsView({
             </div>
           )}
 
+          {isValidating && (
+            <div className="model-scan-progress-card">
+              <div className="model-scan-progress-top">
+                <span className="model-scan-live-title">
+                  {scanProgress?.total
+                    ? `Scanning models (${scanProgress.completed}/${scanProgress.total})...`
+                    : `Fetching model catalog from ${activeProviderMeta.company}...`}
+                </span>
+                <div className="model-scan-live-counts">
+                  <span className="model-count-pill pill-available">
+                    ✓ {scanProgress?.availableCount ?? 0}
+                  </span>
+                  <span className="model-count-pill pill-unavailable">
+                    ✕ {scanProgress?.unavailableCount ?? 0}
+                  </span>
+                </div>
+              </div>
+              {scanProgress?.total > 0 && (
+                <>
+                  <div className="model-progress-track">
+                    <div
+                      className="model-progress-fill"
+                      style={{
+                        width: `${Math.min(
+                          100,
+                          Math.round((scanProgress.completed / scanProgress.total) * 100)
+                        )}%`,
+                      }}
+                    />
+                  </div>
+                  {scanProgress.currentModelId && (
+                    <div className="model-scan-current">
+                      Probing <code>{scanProgress.currentModelId}</code>
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+          )}
+
           {apiFeedback && (
             <div className={`settings-inline-alert ${apiFeedback.type === 'success' ? 'alert-success' : 'alert-error'}`}>
               {apiFeedback.message}
             </div>
           )}
 
-          <div className="model-scan-bar">
-            <label className="field-label" style={{ margin: 0 }}>
-              <span>{activeProviderMeta.shortLabel} Model</span>
-            </label>
-            <div className="model-scan-meta">
-              {isValidating ? (
-                <span className="model-scan-status">
-                  {scanProgress?.total
-                    ? `Testing ${scanProgress.completed}/${scanProgress.total} (${scanProgress.availableCount} ok)...`
-                    : `Fetching models from ${activeProviderMeta.company}...`}
-                </span>
-              ) : (
-                <span className="model-scan-status">
-                  {hasScanned
-                    ? `${availableModels.length} available`
-                    : `${availableModels.length} defaults · Scan to test all`}
-                </span>
-              )}
-              {unavailableModels.length > 0 && (
-                <button
-                  type="button"
-                  className="model-unavailable-toggle"
-                  onClick={() => setShowUnavailable((prev) => !prev)}
-                >
-                  {showUnavailable ? 'Hide' : 'Show'} {unavailableModels.length} unavailable
-                </button>
-              )}
+          <div className="model-report-header">
+            <div className="model-report-title-row">
+              <label className="field-label" style={{ margin: 0 }}>
+                <span>{activeProviderMeta.shortLabel} Model Availability</span>
+              </label>
+              <span className={`model-scan-badge ${hasScanned ? 'badge-scanned' : 'badge-untested'}`}>
+                {hasScanned ? '✓ Verified Scan' : 'Default Presets'}
+              </span>
+            </div>
+
+            <div className="model-filter-tabs" role="tablist" aria-label="Filter models by connection status">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={modelFilterTab === 'selected'}
+                className={`model-filter-tab ${modelFilterTab === 'selected' ? 'model-filter-tab-active' : ''}`}
+                onClick={() => setModelFilterTab('selected')}
+              >
+                ★ Selected
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={modelFilterTab === 'available'}
+                className={`model-filter-tab filter-tab-ok ${modelFilterTab === 'available' ? 'model-filter-tab-active' : ''}`}
+                onClick={() => setModelFilterTab('available')}
+              >
+                ✓ Available ({availableModels.length})
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={modelFilterTab === 'unavailable'}
+                className={`model-filter-tab filter-tab-fail ${modelFilterTab === 'unavailable' ? 'model-filter-tab-active' : ''}`}
+                onClick={() => setModelFilterTab('unavailable')}
+              >
+                ✕ Unavailable ({unavailableModels.length})
+              </button>
             </div>
           </div>
 
-          <div className="model-select-group">
-            {availableModels.map((m) => (
-              <label
-                key={m.id}
-                className={`model-option ${model === m.id ? 'model-option-active' : ''}`}
-              >
-                <input
-                  type="radio"
-                  name="ai-model"
-                  value={m.id}
-                  checked={model === m.id}
-                  onChange={() =>
-                    setSelectedModelByProvider((prev) => ({
-                      ...prev,
-                      [provider]: m.id,
-                    }))
-                  }
-                />
-                <div className="model-option-text">
-                  <div className="model-option-title">
-                    <span>{m.fullName}</span>
-                    <div className="model-option-badges">
-                      {typeof m.latencyMs === 'number' && (
-                        <span className="model-latency-pill">✓ {m.latencyMs}ms</span>
-                      )}
-                      <span className="model-option-tag">{m.shortName}</span>
+          {modelFilterTab === 'selected' && (
+            <div className="model-group-section">
+              <div className="model-group-header model-group-selected">
+                <span>★ {isSelectedSaved ? 'Selected & Saved Model' : 'Selected Model'}</span>
+                {availableModels.length > 0 && (
+                  <button
+                    type="button"
+                    className="model-switch-link"
+                    onClick={() => setModelFilterTab('available')}
+                  >
+                    Change in Available ({availableModels.length}) →
+                  </button>
+                )}
+              </div>
+              {selectedModelObj ? (
+                <div className="model-option model-option-active model-selected-card">
+                  <div className="model-option-text">
+                    <div className="model-option-title">
+                      <span>{selectedModelObj.fullName}</span>
+                      <div className="model-option-badges">
+                        {isSelectedSaved ? (
+                          <span className="model-latency-pill">✓ Saved</span>
+                        ) : (
+                          <span className="model-pending-pill">Unsaved</span>
+                        )}
+                        {typeof selectedModelObj.latencyMs === 'number' ? (
+                          <span className="model-latency-pill">
+                            ⚡ {formatResponseSeconds(selectedModelObj.latencyMs)}
+                          </span>
+                        ) : (
+                          <span className="model-preset-pill">Preset</span>
+                        )}
+                        <span className="model-option-tag">{selectedModelObj.shortName}</span>
+                      </div>
                     </div>
-                  </div>
-                  <div className="model-option-desc">
-                    {m.desc}
-                    <span className="model-id-sub"> · {m.id}</span>
+                    <div className="model-option-desc">
+                      {selectedModelObj.desc}
+                      <span className="model-id-sub"> · {selectedModelObj.id}</span>
+                    </div>
+                    {savedModelObj && savedModelObj.id !== selectedModelObj.id && (
+                      <div className="model-saved-diff-note">
+                        Currently saved: <strong>{savedModelObj.fullName}</strong> ({savedModelObj.id}) · click Save below to switch.
+                      </div>
+                    )}
                   </div>
                 </div>
-              </label>
-            ))}
-          </div>
-
-          {showUnavailable && unavailableModels.length > 0 && (
-            <div className="model-unavailable-list">
-              {unavailableModels.map((u) => (
-                <div key={u.id} className="model-option-unavailable">
-                  <div className="model-unavailable-top">
-                    <span className="model-unavailable-name">{u.fullName}</span>
-                    <span className="model-unavailable-id">{u.id}</span>
-                  </div>
-                  <div className="model-unavailable-reason">✕ {u.error || 'Unavailable'}</div>
+              ) : (
+                <div className="model-empty-box model-empty-error">
+                  ✕ No model available for {activeProviderMeta.shortLabel}. Check Available or Unavailable tab.
                 </div>
-              ))}
+              )}
             </div>
           )}
+
+          {modelFilterTab === 'available' && (
+            <div className="model-group-section">
+              <div className="model-group-header model-group-ok">
+                <span>✓ Available to Connect ({availableModels.length})</span>
+                <span className="model-group-hint">
+                  {hasScanned ? 'Ready · click to select' : 'Scan key to verify connection'}
+                </span>
+              </div>
+              {availableModels.length > 0 ? (
+                <div className="model-select-group">
+                  {availableModels.map((m) => (
+                    <label
+                      key={m.id}
+                      className={`model-option ${model === m.id ? 'model-option-active' : ''}`}
+                    >
+                      <input
+                        type="radio"
+                        name="ai-model"
+                        value={m.id}
+                        checked={model === m.id}
+                        onChange={() => {
+                          setSelectedModelByProvider((prev) => ({
+                            ...prev,
+                            [provider]: m.id,
+                          }));
+                          setFeedbackForSection('api', null);
+                        }}
+                      />
+                      <div className="model-option-text">
+                        <div className="model-option-title">
+                          <span>{m.fullName}</span>
+                          <div className="model-option-badges">
+                            {typeof m.latencyMs === 'number' ? (
+                              <span className="model-latency-pill">
+                                ✓ {formatResponseSeconds(m.latencyMs)}
+                              </span>
+                            ) : (
+                              <span className="model-preset-pill">Preset</span>
+                            )}
+                            <span className="model-option-tag">{m.shortName}</span>
+                          </div>
+                        </div>
+                        <div className="model-option-desc">
+                          {m.desc}
+                          <span className="model-id-sub"> · {m.id}</span>
+                        </div>
+                      </div>
+                    </label>
+                  ))}
+                </div>
+              ) : (
+                <div className="model-empty-box model-empty-error">
+                  ✕ No models connected with this API key. Review the unavailable reasons below or paste another key.
+                </div>
+              )}
+            </div>
+          )}
+
+          {modelFilterTab === 'unavailable' && (
+            <div className="model-group-section">
+              {unavailableModels.length > 0 ? (
+                <>
+                  <div className="model-group-header model-group-fail">
+                    <span>✕ Cannot Connect / Unavailable ({unavailableModels.length})</span>
+                    <span className="model-group-hint">Rejected or quota-limited</span>
+                  </div>
+                  <div className="model-unavailable-list">
+                    {unavailableModels.map((u) => (
+                      <div key={u.id} className="model-option-unavailable">
+                        <div className="model-unavailable-top">
+                          <span className="model-unavailable-name">{u.fullName}</span>
+                          <div className="model-option-badges">
+                            {typeof u.statusCode === 'number' && (
+                              <span className="model-http-pill">HTTP {u.statusCode}</span>
+                            )}
+                            <span className="model-status-fail-pill">✕ Unavailable</span>
+                          </div>
+                        </div>
+                        <div className="model-unavailable-id">{u.id}</div>
+                        <div className="model-unavailable-reason">✕ {u.error || 'Connection failed'}</div>
+                      </div>
+                    ))}
+                  </div>
+                </>
+              ) : hasScanned ? (
+                <div className="model-all-ok-note">
+                  ✓ All {availableModels.length} tested models connected with 0 failures.
+                </div>
+              ) : modelFilterTab === 'unavailable' ? (
+                <div className="model-empty-box">
+                  Click <strong>⚡ Scan Models</strong> above to see which models can and cannot connect with this key.
+                </div>
+              ) : null}
+            </div>
+          )}
+
+          <div className="section-save-bar">
+            <span className={`section-save-status ${dirty.api ? 'status-dirty' : ''}`}>
+              {dirty.api
+                ? `● Unsaved ${activeProviderMeta.shortLabel} changes`
+                : hasConfiguredActiveKey
+                ? `✓ ${activeProviderMeta.shortLabel} & model saved`
+                : 'API key required'}
+            </span>
+            <button
+              type="button"
+              className={`btn-section-save btn-section-save-primary ${dirty.api ? 'btn-section-save-dirty' : ''}`}
+              onClick={handleSaveApiSection}
+              disabled={!hasConfiguredActiveKey || isValidating || savingSection === 'api'}
+            >
+              {savingSection === 'api' ? 'Saving...' : `✓ Save ${activeProviderMeta.shortLabel} & Model`}
+            </button>
+          </div>
+          {sectionFeedback.api && (
+            <div
+              className={`settings-inline-alert ${
+                sectionFeedback.api.type === 'success' ? 'alert-success' : 'alert-error'
+              }`}
+            >
+              {sectionFeedback.api.message}
+            </div>
+          )}
+
+          {/* Optional Tier 2: Real-Time Deepgram Streaming STT */}
+          <div className="tuning-group" style={{ marginTop: 14, paddingTop: 12, borderTop: '1px solid rgba(255,255,255,0.08)' }}>
+            <div className="section-header-row" style={{ marginBottom: 4 }}>
+              <label className="field-label" style={{ marginBottom: 0 }}>
+                <span>🎙️ Live Streaming STT (Deepgram Nova-3 · Optional)</span>
+              </label>
+              <span className={`context-status-badge ${savedHasDeepgramKey ? 'context-active' : ''}`}>
+                {savedHasDeepgramKey ? '✓ Ultra-Fast Live STT' : 'Built-in VAD Active'}
+              </span>
+            </div>
+            <p className="settings-desc" style={{ marginBottom: 8 }}>
+              Optional: add a{' '}
+              <a href="https://console.deepgram.com/" target="_blank" rel="noopener noreferrer" className="settings-link">
+                Deepgram
+              </a>{' '}
+              key for sub-200ms streaming captions, neural VAD &amp; automatic utterance endpointing. Without it, built-in adaptive voice-band VAD + stateless STT runs automatically.
+            </p>
+            {savedHasDeepgramKey && !deepgramDraftKey.trim() && (
+              <div className="vault-key-banner" style={{ marginBottom: 8 }}>
+                <div className="vault-key-info">
+                  <span className="vault-lock-icon">🔒</span>
+                  <span className="vault-key-label">Deepgram key stored in OS Vault</span>
+                  {savedDeepgramKeyHint && <code className="vault-key-hint">{savedDeepgramKeyHint}</code>}
+                </div>
+                <button
+                  type="button"
+                  className="btn-secondary-sm btn-danger-sm"
+                  disabled={savingDeepgram}
+                  onClick={async () => {
+                    if (!onClearDeepgramKey) return;
+                    setSavingDeepgram(true);
+                    setDeepgramFeedback(null);
+                    try {
+                      await onClearDeepgramKey();
+                      setDeepgramFeedback({ type: 'success', message: 'Deepgram key removed. Using built-in adaptive VAD.' });
+                    } finally {
+                      setSavingDeepgram(false);
+                    }
+                  }}
+                >
+                  🗑 Remove
+                </button>
+              </div>
+            )}
+            <div className="key-input-row">
+              <input
+                type="password"
+                className="key-input"
+                value={deepgramDraftKey}
+                onChange={(e) => {
+                  setDeepgramDraftKey(e.target.value);
+                  setDeepgramFeedback(null);
+                }}
+                placeholder={savedHasDeepgramKey ? 'Paste new Deepgram key to replace...' : 'Paste optional Deepgram API key...'}
+                disabled={savingDeepgram}
+              />
+              <button
+                type="button"
+                className="btn-secondary-sm"
+                disabled={savingDeepgram || !deepgramDraftKey.trim()}
+                onClick={async () => {
+                  if (!onSaveDeepgramKey || !deepgramDraftKey.trim()) return;
+                  setSavingDeepgram(true);
+                  setDeepgramFeedback(null);
+                  try {
+                    const res = await onSaveDeepgramKey(deepgramDraftKey.trim());
+                    if (res?.ok !== false) {
+                      setDeepgramDraftKey('');
+                      setDeepgramFeedback({ type: 'success', message: 'Deepgram Live STT saved! Restart Meeting Ear to stream.' });
+                    } else {
+                      setDeepgramFeedback({ type: 'error', message: res?.error || 'Could not save Deepgram key.' });
+                    }
+                  } finally {
+                    setSavingDeepgram(false);
+                  }
+                }}
+              >
+                {savingDeepgram ? 'Saving...' : 'Save STT Key'}
+              </button>
+            </div>
+            {deepgramFeedback && (
+              <div className={`settings-inline-alert ${deepgramFeedback.type === 'success' ? 'alert-success' : 'alert-error'}`}>
+                {deepgramFeedback.message}
+              </div>
+            )}
+          </div>
         </section>
 
         {/* ═══════════════════════════════════════════════════════════
@@ -936,7 +1621,10 @@ export default function SettingsView({
                   key={m.id}
                   type="button"
                   className={`tuning-chip ${interviewMode === m.id ? 'tuning-chip-active' : ''}`}
-                  onClick={() => setInterviewMode(m.id)}
+                  onClick={() => {
+                    setInterviewMode(m.id);
+                    setFeedbackForSection('tuning', null);
+                  }}
                   data-tip={m.desc}
                 >
                   <span className="tuning-chip-title">{m.label}</span>
@@ -957,7 +1645,10 @@ export default function SettingsView({
                   key={p.id}
                   type="button"
                   className={`tuning-chip ${latencyMode === p.id ? 'tuning-chip-active' : ''}`}
-                  onClick={() => setLatencyMode(p.id)}
+                  onClick={() => {
+                    setLatencyMode(p.id);
+                    setFeedbackForSection('tuning', null);
+                  }}
                   data-tip={p.desc}
                 >
                   <span className="tuning-chip-title">{p.label}</span>
@@ -978,7 +1669,10 @@ export default function SettingsView({
                   key={opt.id}
                   type="button"
                   className={`tuning-chip ${responseLength === opt.id ? 'tuning-chip-active' : ''}`}
-                  onClick={() => setResponseLength(opt.id)}
+                  onClick={() => {
+                    setResponseLength(opt.id);
+                    setFeedbackForSection('tuning', null);
+                  }}
                   data-tip={opt.desc}
                 >
                   <span className="tuning-chip-title">{opt.label}</span>
@@ -1001,7 +1695,10 @@ export default function SettingsView({
                   key={opt.id}
                   type="button"
                   className={`tuning-chip ${responseTone === opt.id ? 'tuning-chip-active' : ''}`}
-                  onClick={() => setResponseTone(opt.id)}
+                  onClick={() => {
+                    setResponseTone(opt.id);
+                    setFeedbackForSection('tuning', null);
+                  }}
                   data-tip={opt.desc}
                 >
                   <span className="tuning-chip-title">{opt.label}</span>
@@ -1023,10 +1720,36 @@ export default function SettingsView({
               className="context-textarea"
               rows={2}
               value={customInstructions}
-              onChange={(e) => setCustomInstructions(e.target.value)}
+              onChange={(e) => {
+                setCustomInstructions(e.target.value);
+                setFeedbackForSection('tuning', null);
+              }}
               placeholder='e.g. "Always write code in TypeScript, highlight my distributed caching work first, and end with 1 crisp trade-off."'
             />
           </div>
+
+          <div className="section-save-bar">
+            <span className={`section-save-status ${dirty.tuning ? 'status-dirty' : ''}`}>
+              {dirty.tuning ? '● Unsaved tuning changes' : '✓ Tuning saved'}
+            </span>
+            <button
+              type="button"
+              className={`btn-section-save ${dirty.tuning ? 'btn-section-save-dirty' : ''}`}
+              onClick={handleSaveTuningSection}
+              disabled={savingSection === 'tuning'}
+            >
+              {savingSection === 'tuning' ? 'Saving...' : '💾 Save AI Tuning'}
+            </button>
+          </div>
+          {sectionFeedback.tuning && (
+            <div
+              className={`settings-inline-alert ${
+                sectionFeedback.tuning.type === 'success' ? 'alert-success' : 'alert-error'
+              }`}
+            >
+              {sectionFeedback.tuning.message}
+            </div>
+          )}
         </section>
 
         {/* ═══════════════════════════════════════════════════════════
@@ -1038,57 +1761,272 @@ export default function SettingsView({
               <span className="section-num-badge">5</span>
               <h3 className="settings-title">✨ Display &amp; Transparency</h3>
             </div>
-            <span className="opacity-val-badge">{opacity}%</span>
+            <span className="opacity-val-badge">
+              Outer {opacity}% · Ans {responseOpacity}%
+            </span>
           </div>
-          <p className="settings-desc">Adjust overlay glass opacity for effortless reading during live calls:</p>
+          <p className="settings-desc">
+            One transparency setting controls the entire window & all inner boxes (sidebar, headers, inputs, question bubbles, menus), while the second controls only AI answer boxes:
+          </p>
 
-          <div className="slider-row">
-            <span className="slider-label">Glass</span>
-            <input
-              type="range"
-              min="15"
-              max="98"
-              step="1"
-              value={opacity}
-              onChange={handleSliderChange}
-              className="opacity-slider"
-            />
-            <span className="slider-label">Solid</span>
+          <div className="opacity-control-group">
+            <div className="opacity-sub-header">
+              <span className="opacity-sub-title">🪟 Window &amp; All Boxes (Except Answers)</span>
+              <span className="opacity-val-badge">{opacity}%</span>
+            </div>
+            <div className="slider-row">
+              <span className="slider-label">Glass</span>
+              <input
+                type="range"
+                min="15"
+                max="98"
+                step="1"
+                value={opacity}
+                onChange={handleSliderChange}
+                className="opacity-slider"
+                aria-label="Outer window box opacity"
+              />
+              <span className="slider-label">Solid</span>
+            </div>
+            <div className="preset-row">
+              {OPACITY_PRESETS.map((p) => (
+                <button
+                  key={`outer-${p.value}`}
+                  type="button"
+                  className={`preset-btn ${Math.abs(opacity - p.value) <= 5 ? 'preset-btn-active' : ''}`}
+                  onClick={() => handlePresetClick(p.value)}
+                  data-tip={`Outer box: ${p.desc}`}
+                >
+                  {p.label}
+                </button>
+              ))}
+            </div>
           </div>
 
-          <div className="preset-row">
-            {OPACITY_PRESETS.map((p) => (
-              <button
-                key={p.value}
-                type="button"
-                className={`preset-btn ${Math.abs(opacity - p.value) <= 5 ? 'preset-btn-active' : ''}`}
-                onClick={() => handlePresetClick(p.value)}
-                data-tip={p.desc}
+          <div className="opacity-control-group">
+            <div className="opacity-sub-header">
+              <span className="opacity-sub-title">💬 Answer Response Box Only</span>
+              <div className="opacity-sub-actions">
+                {responseOpacity !== opacity && (
+                  <button
+                    type="button"
+                    className="opacity-sync-btn"
+                    onClick={() => handleResponsePresetClick(opacity)}
+                    data-tip="Set answer response opacity equal to outer window opacity"
+                  >
+                    🔗 Match Outer
+                  </button>
+                )}
+                <span className="opacity-val-badge">{responseOpacity}%</span>
+              </div>
+            </div>
+            <div className="slider-row">
+              <span className="slider-label">Glass</span>
+              <input
+                type="range"
+                min="15"
+                max="98"
+                step="1"
+                value={responseOpacity}
+                onChange={handleResponseSliderChange}
+                className="opacity-slider"
+                aria-label="Answer response box opacity"
+              />
+              <span className="slider-label">Solid</span>
+            </div>
+            <div className="preset-row">
+              {OPACITY_PRESETS.map((p) => (
+                <button
+                  key={`resp-${p.value}`}
+                  type="button"
+                  className={`preset-btn ${Math.abs(responseOpacity - p.value) <= 5 ? 'preset-btn-active' : ''}`}
+                  onClick={() => handleResponsePresetClick(p.value)}
+                  data-tip={`Answer box: ${p.desc}`}
+                >
+                  {p.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="opacity-control-group">
+            <div className="opacity-sub-header">
+              <span className="opacity-sub-title">📐 Answer Box Dimensions (Auto-Adjusts Answer)</span>
+              <div className="opacity-sub-actions">
+                {(answerBoxWidth !== DEFAULT_ANSWER_BOX_WIDTH || answerBoxMaxHeight !== DEFAULT_ANSWER_BOX_MAX_HEIGHT) && (
+                  <button
+                    type="button"
+                    className="opacity-sync-btn"
+                    onClick={handleResetBoxDimensions}
+                    data-tip="Reset width & height to default (94% · Auto)"
+                  >
+                    ↺ Reset
+                  </button>
+                )}
+                <span className="opacity-val-badge">
+                  {answerBoxWidth}% · {answerBoxMaxHeight > 0 ? `${answerBoxMaxHeight}px` : 'Auto'}
+                </span>
+              </div>
+            </div>
+
+            <div className="slider-row">
+              <span className="slider-label">Width</span>
+              <input
+                type="range"
+                min={MIN_ANSWER_BOX_WIDTH}
+                max={MAX_ANSWER_BOX_WIDTH}
+                step="1"
+                value={answerBoxWidth}
+                onChange={(e) => handleBoxWidthChange(e.target.value)}
+                className="opacity-slider"
+                aria-label="Answer box width percentage"
+              />
+              <span className="slider-label">{answerBoxWidth}%</span>
+            </div>
+            <div className="preset-row">
+              {[
+                { label: 'Compact 66%', value: 66 },
+                { label: 'Medium 80%', value: 80 },
+                { label: 'Wide 94%', value: 94 },
+                { label: 'Full 100%', value: 100 },
+              ].map((p) => (
+                <button
+                  key={`box-w-${p.value}`}
+                  type="button"
+                  className={`preset-btn ${Math.abs(answerBoxWidth - p.value) <= 3 ? 'preset-btn-active' : ''}`}
+                  onClick={() => handleBoxWidthChange(p.value)}
+                >
+                  {p.label}
+                </button>
+              ))}
+            </div>
+
+            <div className="slider-row">
+              <span className="slider-label">Height</span>
+              <input
+                type="range"
+                min="0"
+                max={MAX_ANSWER_BOX_MAX_HEIGHT}
+                step="10"
+                value={answerBoxMaxHeight}
+                onChange={(e) => {
+                  const raw = Number(e.target.value);
+                  handleBoxHeightChange(raw > 0 && raw < MIN_ANSWER_BOX_MAX_HEIGHT ? 0 : raw);
+                }}
+                className="opacity-slider"
+                aria-label="Answer box max height"
+              />
+              <span className="slider-label">
+                {answerBoxMaxHeight > 0 ? `${answerBoxMaxHeight}px` : 'Auto'}
+              </span>
+            </div>
+            <div className="preset-row">
+              {[
+                { label: 'Auto Fit', value: 0 },
+                { label: 'Short 180px', value: 180 },
+                { label: 'Med 300px', value: 300 },
+                { label: 'Tall 460px', value: 460 },
+              ].map((p) => (
+                <button
+                  key={`box-h-${p.value}`}
+                  type="button"
+                  className={`preset-btn ${
+                    p.value === 0
+                      ? answerBoxMaxHeight === 0
+                        ? 'preset-btn-active'
+                        : ''
+                      : Math.abs(answerBoxMaxHeight - p.value) <= 25
+                      ? 'preset-btn-active'
+                      : ''
+                  }`}
+                  onClick={() => handleBoxHeightChange(p.value)}
+                >
+                  {p.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="opacity-preview-stage" aria-label="Display & answer box live preview">
+            <div
+              className="opacity-preview-outer"
+              style={{
+                backgroundColor: `rgba(17, 17, 20, ${(opacity / 100).toFixed(2)})`,
+                backdropFilter: `blur(${Math.max(2, Math.round((opacity / 100) * 16))}px)`,
+                WebkitBackdropFilter: `blur(${Math.max(2, Math.round((opacity / 100) * 16))}px)`,
+              }}
+            >
+              <div className="opacity-preview-meta">
+                <span>Window ({opacity}%)</span>
+                <span>
+                  Answer ({responseOpacity}% · {answerBoxWidth}%{' '}
+                  {answerBoxMaxHeight > 0 ? `× ${answerBoxMaxHeight}px` : 'Auto'})
+                </span>
+              </div>
+              <div
+                className="opacity-preview-answer"
+                style={{
+                  ...computeAnswerBoxStyleVars({
+                    widthPct: answerBoxWidth,
+                    maxHeightPx: answerBoxMaxHeight,
+                  }),
+                  width: `${answerBoxWidth}%`,
+                  maxHeight: answerBoxMaxHeight > 0 ? `${Math.min(130, Math.round(answerBoxMaxHeight * 0.42))}px` : 'none',
+                  overflowY: answerBoxMaxHeight > 0 ? 'auto' : 'visible',
+                  fontSize: 'var(--answer-font-size, 11.5px)',
+                  lineHeight: 'var(--answer-line-height, 1.45)',
+                  padding: 'var(--answer-padding-y, 8px) var(--answer-padding-x, 10px)',
+                  backgroundColor: `rgba(24, 24, 28, ${(responseOpacity / 100).toFixed(2)})`,
+                  borderColor: `rgba(255, 255, 255, ${Math.max(0.08, (responseOpacity / 100) * 0.2).toFixed(2)})`,
+                }}
               >
-                {p.label}
-              </button>
-            ))}
+                <strong>Answer Preview:</strong> Single Responsibility Principle keeps each class focused on one reason to change — font size, padding, wrapping, and scroll automatically adapt to your box size.
+              </div>
+            </div>
           </div>
+
+          <div className="section-save-bar">
+            <span className={`section-save-status ${dirty.display ? 'status-dirty' : ''}`}>
+              {dirty.display ? '● Unsaved display changes' : '✓ Display saved'}
+            </span>
+            <button
+              type="button"
+              className={`btn-section-save ${dirty.display ? 'btn-section-save-dirty' : ''}`}
+              onClick={handleSaveDisplaySection}
+              disabled={savingSection === 'display'}
+            >
+              {savingSection === 'display' ? 'Saving...' : '💾 Save Display'}
+            </button>
+          </div>
+          {sectionFeedback.display && (
+            <div
+              className={`settings-inline-alert ${
+                sectionFeedback.display.type === 'success' ? 'alert-success' : 'alert-error'
+              }`}
+            >
+              {sectionFeedback.display.message}
+            </div>
+          )}
         </section>
       </div>
 
-      {/* ─── Sticky Save Footer ────────────────────────────────────── */}
+      {/* ─── Sticky Navigation Footer ─────────────────────────────── */}
       <div className="settings-sticky-footer">
-        {saveFeedback && (
-          <div className={`settings-inline-alert ${saveFeedback.type === 'success' ? 'alert-success' : 'alert-error'}`} style={{ marginBottom: '6px' }}>
-            {saveFeedback.message}
-          </div>
-        )}
-        <button
-          type="button"
-          className="btn-primary settings-save-btn"
-          onClick={handleSave}
-          disabled={!hasConfiguredActiveKey || isValidating}
-        >
-          {isValidating
-            ? 'Scanning & Validating...'
-            : `✓ Save ${activeProviderMeta.shortLabel} & All Settings`}
-        </button>
+        <div className="settings-footer-row">
+          <span className={`settings-footer-summary ${unsavedSectionNames.length > 0 ? 'summary-unsaved' : ''}`}>
+            {unsavedSectionNames.length > 0
+              ? `Unsaved: ${unsavedSectionNames.join(', ')}`
+              : 'Each section saves independently'}
+          </span>
+          <button
+            type="button"
+            className="btn-primary settings-done-btn"
+            onClick={onBackToChat}
+            disabled={!isReady}
+          >
+            {isReady ? '← Back to Chat' : 'Save Key in Section 3 First'}
+          </button>
+        </div>
       </div>
     </div>
   );

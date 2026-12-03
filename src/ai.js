@@ -1,4 +1,11 @@
 import { GoogleGenAI } from '@google/genai';
+import {
+  buildFollowUpPrompt,
+  parseSuggestedQuestions,
+  normalizeQuestionForCompare,
+  extractCoreQuestionText,
+} from './utils/followUpQuestions.js';
+import { classifyUtteranceIntent } from './utils/smartHearing.js';
 
 export const PROVIDERS = [
   {
@@ -105,8 +112,10 @@ export const LATENCY_PROFILES = [
     id: 'instant',
     label: '⚡ Instant',
     shortLabel: '⚡ Fast',
-    desc: 'Zero-think low-latency streaming (<1s) + 600ms speech trigger',
+    desc: 'Zero-think low-latency streaming (<1s) + 850ms voice trigger',
     thinkingBudget: 0,
+    reasoningEffort: 'low',
+    historyLimit: 4,
     temperature: 0.25,
     topP: 0.85,
     maxTokens: { quick: 280, star: 420, coding: 820, design: 600 },
@@ -115,8 +124,10 @@ export const LATENCY_PROFILES = [
     id: 'balanced',
     label: '⚖️ Balanced',
     shortLabel: '⚖️ Bal',
-    desc: 'Light reasoning + 900ms speech trigger',
+    desc: 'Light reasoning + 1.4s voice trigger',
     thinkingBudget: 512,
+    reasoningEffort: 'medium',
+    historyLimit: 6,
     temperature: 0.35,
     topP: 0.9,
     maxTokens: { quick: 400, star: 560, coding: 1100, design: 850 },
@@ -127,6 +138,8 @@ export const LATENCY_PROFILES = [
     shortLabel: '🧠 Deep',
     desc: 'Full reasoning depth for complex algorithms & architecture',
     thinkingBudget: null,
+    reasoningEffort: null,
+    historyLimit: 10,
     temperature: 0.4,
     topP: 0.95,
     maxTokens: { quick: 600, star: 780, coding: 1700, design: 1300 },
@@ -179,7 +192,7 @@ export const RESPONSE_TONE_OPTIONS = [
 ];
 
 export const EAR_TRIGGER_MODES = [
-  { id: 'smart', label: '🎯 Smart Q', desc: 'Live captions everything & auto-answers real questions (skips small talk)' },
+  { id: 'smart', label: '🎯 Smart Q', desc: 'Detects real questions & ignores casual talk, mic checks, and filler' },
   { id: 'auto', label: '⚡ Auto', desc: 'Auto-answers every spoken turn right on pause' },
   { id: 'manual', label: '✋ Manual', desc: 'Silent live captions — answer only on ⚡ Now or ⌘⇧↵' },
 ];
@@ -191,10 +204,13 @@ const DEFAULT_MODELS = {
   claude: 'claude-sonnet-4-5-20250929',
 };
 const FALLBACK_MODELS_BY_PROVIDER = {
-  gemini: ['gemini-flash-latest', 'gemini-3.8-flash'],
+  gemini: ['gemini-flash-lite-latest', 'gemini-flash-latest', 'gemini-2.5-flash-lite', 'gemini-2.5-flash'],
   openai: ['gpt-4o-mini', 'gpt-4.1-mini', 'gpt-4o'],
   claude: ['claude-sonnet-4-5-20250929', 'claude-haiku-4-5-20251001', 'claude-3-7-sonnet-latest'],
 };
+const DEFAULT_FIRST_BYTE_TIMEOUT_MS = 10000;
+const DEFAULT_MEDIA_FIRST_BYTE_TIMEOUT_MS = 14000;
+const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 15000;
 const MAX_TEXT_HISTORY_ITEMS = 10;
 
 const GEMINI_MODELS_ENDPOINT = 'https://generativelanguage.googleapis.com/v1beta/models';
@@ -227,6 +243,13 @@ let activeMainRequestId = null;
 const modelsWithoutThinkingConfig = new Set();
 const openaiModelsWithoutTemperature = new Set();
 const openaiModelsUsingLegacyMaxTokens = new Set();
+const openaiModelsWithoutReasoningEffort = new Set();
+const demotedModels = new Map();
+
+const MAX_ANSWER_CACHE_SIZE = 40;
+const ANSWER_CACHE_TTL_MS = 30 * 60 * 1000;
+const answerCache = new Map();
+const followUpCache = new Map();
 
 const knownModelRegistry = new Map(
   Object.values(PROVIDER_MODELS)
@@ -462,7 +485,208 @@ function getResponseToneObj(toneId = currentResponseTone) {
 
 function supportsThinkingConfig(modelId) {
   if (!modelId || modelsWithoutThinkingConfig.has(modelId)) return false;
-  return /gemini-(2\.5|3)/i.test(modelId) && !/lite/i.test(modelId);
+  return (
+    /gemini-(2\.5|3)/i.test(modelId) ||
+    /^gemini-(?:flash|flash-lite|pro)-latest$/i.test(modelId)
+  );
+}
+
+function requiresGeminiThinking(modelId = '') {
+  return /gemini-(?:2\.5|3)-pro/i.test(modelId) || /^gemini-pro-latest$/i.test(modelId);
+}
+
+function resolveGeminiThinkingBudget(modelId, requestedBudget) {
+  if (!supportsThinkingConfig(modelId)) return null;
+  if (/^gemini-3/i.test(modelId)) return null;
+  if (requiresGeminiThinking(modelId)) {
+    if (requestedBudget === 0) return 128;
+    if (requestedBudget === null || requestedBudget === undefined) return 1024;
+    return Math.max(128, Math.min(2048, Number(requestedBudget) || 256));
+  }
+  if (requestedBudget === null || requestedBudget === undefined) {
+    return 1024;
+  }
+  return Math.max(0, Number(requestedBudget) || 0);
+}
+
+function buildGeminiThinkingConfig(modelId, requestedBudget) {
+  if (!supportsThinkingConfig(modelId)) return null;
+  if (/^gemini-3/i.test(modelId)) {
+    if (requestedBudget === 0) {
+      return { thinkingLevel: requiresGeminiThinking(modelId) ? 'LOW' : 'MINIMAL' };
+    }
+    if (typeof requestedBudget === 'number' && requestedBudget > 0 && requestedBudget <= 512) {
+      return { thinkingLevel: 'LOW' };
+    }
+    return { thinkingLevel: 'MEDIUM' };
+  }
+  const budget = resolveGeminiThinkingBudget(modelId, requestedBudget);
+  return typeof budget === 'number' ? { thinkingBudget: budget } : null;
+}
+
+function computeEffectiveMaxOutputTokens({
+  provider = 'gemini',
+  modelId = '',
+  maxOutputTokens = 400,
+  effectiveThinkingBudget = null,
+  effectiveThinkingConfig = null,
+  reasoningEffort = null,
+}) {
+  const base = Math.max(180, Number(maxOutputTokens) || 400);
+  if (provider === 'gemini') {
+    const budget =
+      typeof effectiveThinkingConfig?.thinkingBudget === 'number'
+        ? effectiveThinkingConfig.thinkingBudget
+        : effectiveThinkingBudget;
+    if (typeof budget === 'number' && budget > 0) {
+      return Math.min(8192, Math.max(base, budget + Math.max(320, base)));
+    }
+    if (effectiveThinkingConfig?.thinkingLevel && effectiveThinkingConfig.thinkingLevel !== 'MINIMAL') {
+      const reserve = effectiveThinkingConfig.thinkingLevel === 'LOW' ? 500 : 1100;
+      return Math.min(8192, Math.max(base, base + reserve));
+    }
+  }
+  if (provider === 'openai' && supportsOpenAIReasoningEffort(modelId)) {
+    return Math.min(8192, Math.max(base, base + (reasoningEffort === 'low' ? 700 : 1400)));
+  }
+  return base;
+}
+
+function getDemotionScope() {
+  return currentApiKey ? hashTextFast(currentApiKey) : 'vault';
+}
+
+function isModelDemoted(scope, provider, modelId) {
+  const key = `${scope}:${provider}:${modelId}`;
+  const until = demotedModels.get(key);
+  if (!until) return false;
+  if (Date.now() >= until) {
+    demotedModels.delete(key);
+    return false;
+  }
+  return true;
+}
+
+function markModelDemoted(scope, provider, modelId, err) {
+  if (!modelId) return;
+  const msg = (err?.message || '').toLowerCase();
+  let ttlMs = 0;
+  if (err?.status === 404 || msg.includes('not found') || msg.includes('no longer available')) {
+    ttlMs = 30 * 60 * 1000;
+  } else if (
+    isTransientRateLimit(err) ||
+    err?.isTimeout ||
+    err?.isEmptyResponse ||
+    msg.includes('resource_exhausted')
+  ) {
+    ttlMs = 45 * 1000;
+  }
+  if (ttlMs > 0) {
+    demotedModels.set(`${scope}:${provider}:${modelId}`, Date.now() + ttlMs);
+  }
+}
+
+function clearModelDemotion(scope, provider, modelId) {
+  if (!modelId) return;
+  demotedModels.delete(`${scope}:${provider}:${modelId}`);
+}
+
+function prioritizeCandidates(scope, provider, rawCandidates = []) {
+  const healthy = [];
+  const demoted = [];
+  for (const id of rawCandidates) {
+    if (!id) continue;
+    if (isModelDemoted(scope, provider, id)) demoted.push(id);
+    else healthy.push(id);
+  }
+  return [...healthy, ...demoted];
+}
+
+function supportsOpenAIReasoningEffort(modelId) {
+  if (!modelId || openaiModelsWithoutReasoningEffort.has(modelId)) return false;
+  return /^(?:o[134](?:-|$)|gpt-5)/i.test(modelId);
+}
+
+function hashTextFast(str = '') {
+  let hash = 2166136261;
+  for (let i = 0; i < str.length; i++) {
+    hash ^= str.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return (hash >>> 0).toString(36);
+}
+
+function isFollowUpLikeQuestion(normalizedQ = '') {
+  if (!normalizedQ) return false;
+  const words = normalizedQ.split(' ').filter(Boolean);
+  if (words.length <= 1) return true;
+  return (
+    /^(?:shorter|deeper|code|why\??|how come|what about|can you clarify|explain more|elaborate|give\b.*example|make that|expand|trade[- ]?offs?|edge cases)\b/i.test(
+      normalizedQ
+    ) || /\b(?:it|that|this|above|previous|earlier|those|these)\b/i.test(normalizedQ)
+  );
+}
+
+function buildAnswerCacheKey(questionText, systemInstructionText) {
+  const normalizedQ = String(questionText || '')
+    .trim()
+    .replace(/\s+/g, ' ')
+    .toLowerCase();
+  if (!normalizedQ) return '';
+
+  let followUpAnchor = 'standalone';
+  if (isFollowUpLikeQuestion(normalizedQ) && textHistory.length > 0) {
+    const last = textHistory[textHistory.length - 1];
+    const lastText = (last?.parts || []).map((p) => p.text || '').join(' ').slice(0, 400);
+    followUpAnchor = `${last?.role || ''}:${hashTextFast(lastText)}`;
+  }
+
+  return [
+    currentProvider,
+    currentModelId,
+    currentModeId,
+    currentLatencyId,
+    currentResponseLength,
+    currentResponseTone,
+    hashTextFast(systemInstructionText),
+    followUpAnchor,
+    hashTextFast(normalizedQ),
+    normalizedQ.slice(0, 120),
+  ].join('|');
+}
+
+function readCachedAnswer(cacheKey) {
+  if (!cacheKey) return null;
+  const entry = answerCache.get(cacheKey);
+  if (!entry) return null;
+  if (Date.now() - entry.createdAt > ANSWER_CACHE_TTL_MS) {
+    answerCache.delete(cacheKey);
+    return null;
+  }
+  // Refresh LRU order
+  answerCache.delete(cacheKey);
+  answerCache.set(cacheKey, entry);
+  return entry.answer;
+}
+
+function writeCachedAnswer(cacheKey, answer) {
+  const clean = (answer || '').trim();
+  if (!cacheKey || !clean) return;
+  if (answerCache.has(cacheKey)) answerCache.delete(cacheKey);
+  answerCache.set(cacheKey, { answer, createdAt: Date.now() });
+  if (answerCache.size > MAX_ANSWER_CACHE_SIZE) {
+    const oldestKey = answerCache.keys().next().value;
+    if (oldestKey) answerCache.delete(oldestKey);
+  }
+}
+
+export function clearAnswerCache() {
+  answerCache.clear();
+  followUpCache.clear();
+}
+
+export function clearFollowUpCache() {
+  followUpCache.clear();
 }
 
 function getTargetMaxOutputTokens(modeId = currentModeId, latencyId = currentLatencyId) {
@@ -472,37 +696,72 @@ function getTargetMaxOutputTokens(modeId = currentModeId, latencyId = currentLat
   return Math.max(180, Math.round(baseMaxTokens * lengthObj.tokenScale));
 }
 
-function buildSystemInstruction() {
+export function getCompactedHistory(latencyId = currentLatencyId, history = textHistory) {
+  const profile = getLatencyProfileObj(latencyId);
+  const limit = profile.historyLimit || MAX_TEXT_HISTORY_ITEMS;
+  const slice = (Array.isArray(history) ? history : []).slice(-limit);
+  if (profile.id === 'deep') {
+    return slice;
+  }
+  const userCap = profile.id === 'instant' ? 450 : 900;
+  const modelCap = profile.id === 'instant' ? 750 : 1400;
+  return slice.map((turn) => {
+    const cap = turn?.role === 'user' ? userCap : modelCap;
+    const parts = Array.isArray(turn?.parts)
+      ? turn.parts.map((p) =>
+          typeof p?.text === 'string' && p.text.length > cap
+            ? { ...p, text: `${p.text.slice(0, cap).trimEnd()}...` }
+            : p
+        )
+      : [];
+    return { ...turn, parts };
+  });
+}
+
+function compactContextText(raw = '', limit = 2400) {
+  const clean = String(raw || '')
+    .replace(/[ \t]+/g, ' ')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+  return clean.slice(0, limit);
+}
+
+export function buildSystemInstruction() {
   const modeObj = INTERVIEW_MODES.find((m) => m.id === currentModeId) || INTERVIEW_MODES[0];
   const profile = getLatencyProfileObj(currentLatencyId);
   const lengthObj = getResponseLengthObj(currentResponseLength);
   const toneObj = getResponseToneObj(currentResponseTone);
+  const isCompact = profile.id === 'instant' && currentResponseLength !== 'detailed';
+  const resumeLimit = isCompact ? 2400 : profile.id === 'balanced' ? 5400 : 9000;
+  const jdLimit = isCompact ? 1000 : profile.id === 'balanced' ? 2200 : 3500;
+  const customLimit = isCompact ? 700 : 1200;
 
-  let prompt = `You are Vivek AI, an ultra-fast real-time interview & meeting copilot.
-Format every response for instant live-call glanceability: bold key phrases, short punchy lines, zero meta-chatter ("Sure!", "Here is...", "Great question!").`;
+  // Keep static persona + Resume + JD + Custom Instructions at the prefix so
+  // OpenAI / Gemini / Claude prompt prefix caches hit across turns & mode switches.
+  let prompt = `You are Vivek AI, a real-time interview & meeting copilot.
+Format for live glanceability: bold key phrases, crisp lines, zero filler ("Sure!", "Here is...").`;
 
-  if (profile.id === 'instant') {
-    prompt += `\nPriority: SPEED & PRECISION — put the exact spoken takeaway on line 1 immediately, then compact high-signal points.`;
-  }
-
-  prompt += `\n\n${modeObj.promptRule}`;
-  prompt += `\n\nRESPONSE STYLE TUNING:\n- ${lengthObj.promptRule}\n- ${toneObj.promptRule}`;
-
-
-  const trimmedCustom = (userCustomInstructions || '').trim();
-  if (trimmedCustom) {
-    prompt += `\n\nUSER CUSTOM INSTRUCTIONS (strictly follow these preferences):\n${trimmedCustom.slice(0, 1200)}`;
-  }
-
-  const trimmedResume = (userResume || '').trim();
-  const trimmedJD = (userJobDescription || '').trim();
+  const trimmedResume = compactContextText(userResume, resumeLimit);
+  const trimmedJD = compactContextText(userJobDescription, jdLimit);
+  const trimmedCustom = compactContextText(userCustomInstructions, customLimit);
 
   if (trimmedResume) {
-    prompt += `\n\nCANDIDATE RESUME / BACKGROUND (you already know this candidate before answering — weave in their real projects, companies, stack & metrics when relevant):\n${trimmedResume.slice(0, 9000)}`;
+    prompt += `\n\nCANDIDATE RESUME (reference real projects/metrics when relevant):\n${trimmedResume}`;
   }
 
   if (trimmedJD) {
-    prompt += `\n\nTARGET ROLE / JOB DESCRIPTION (align terminology & emphasis to this role):\n${trimmedJD.slice(0, 3500)}`;
+    prompt += `\n\nTARGET ROLE / JD:\n${trimmedJD}`;
+  }
+
+  if (trimmedCustom) {
+    prompt += `\n\nCUSTOM INSTRUCTIONS:\n${trimmedCustom}`;
+  }
+
+  prompt += `\n\n${modeObj.promptRule}`;
+  prompt += `\n\nSTYLE:\n- ${lengthObj.promptRule}\n- ${toneObj.promptRule}`;
+
+  if (profile.id === 'instant') {
+    prompt += `\nPriority: SPEED — put the direct spoken takeaway on line 1, then compact high-signal bullets.`;
   }
 
   return prompt;
@@ -512,10 +771,27 @@ function buildGeminiGenerationConfig(
   targetModelId = currentModelId,
   modeId = currentModeId,
   latencyId = currentLatencyId,
-  abortSignal = undefined
+  abortSignal = undefined,
+  overrides = {}
 ) {
   const profile = getLatencyProfileObj(latencyId);
-  const maxOutputTokens = getTargetMaxOutputTokens(modeId, latencyId);
+  const requestedBudget =
+    overrides.thinkingBudget !== undefined ? overrides.thinkingBudget : profile.thinkingBudget;
+  const thinkingConfig = buildGeminiThinkingConfig(targetModelId, requestedBudget);
+  const effectiveThinkingBudget =
+    typeof thinkingConfig?.thinkingBudget === 'number' ? thinkingConfig.thinkingBudget : null;
+  const requestedMax =
+    overrides.maxOutputTokens !== undefined
+      ? overrides.maxOutputTokens
+      : getTargetMaxOutputTokens(modeId, latencyId);
+  const maxOutputTokens = computeEffectiveMaxOutputTokens({
+    provider: 'gemini',
+    modelId: targetModelId,
+    maxOutputTokens: requestedMax,
+    effectiveThinkingBudget,
+    effectiveThinkingConfig: thinkingConfig,
+  });
+
   const config = {
     systemInstruction: buildSystemInstruction(),
     temperature: profile.temperature,
@@ -523,8 +799,8 @@ function buildGeminiGenerationConfig(
     maxOutputTokens,
   };
 
-  if (profile.thinkingBudget !== null && supportsThinkingConfig(targetModelId)) {
-    config.thinkingConfig = { thinkingBudget: profile.thinkingBudget };
+  if (thinkingConfig) {
+    config.thinkingConfig = thinkingConfig;
   }
   if (abortSignal) {
     config.abortSignal = abortSignal;
@@ -558,24 +834,94 @@ export function recordSpokenCandidateContext(spokenText) {
   }
 }
 
+const SMART_CONTROL_TAGS = ['[SILENCE]', '[IGNORE]', '[SMALLTALK]', '[NON_QUESTION]', '[QUESTION]'];
+
+function isIncompleteControlTag(token = '') {
+  const upper = String(token || '').trim().toUpperCase();
+  if (!upper.startsWith('[')) return false;
+  if (upper.includes(']')) return false;
+  return SMART_CONTROL_TAGS.some((tag) => tag.startsWith(upper));
+}
+
 export function parseSmartAudioOutput(rawText = '') {
   const trimmedStart = rawText.trimStart();
   if (!trimmedStart) {
-    return { isSilence: false, isSmallTalk: false, heard: '', answer: '', lineComplete: false };
+    return {
+      isSilence: false,
+      isSmallTalk: false,
+      classification: 'pending',
+      heard: '',
+      answer: '',
+      lineComplete: false,
+    };
   }
+
+  const upperStart = trimmedStart.toUpperCase();
   if (/^\[SILENCE\]/i.test(trimmedStart)) {
-    return { isSilence: true, isSmallTalk: false, heard: '', answer: '', lineComplete: true };
+    return {
+      isSilence: true,
+      isSmallTalk: false,
+      classification: 'silence',
+      heard: '',
+      answer: '',
+      lineComplete: true,
+    };
+  }
+  if (/^\[(?:SMALLTALK|IGNORE|NON_QUESTION)\]/i.test(trimmedStart)) {
+    return {
+      isSilence: false,
+      isSmallTalk: true,
+      classification: 'ignore',
+      heard: '',
+      answer: '',
+      lineComplete: true,
+    };
   }
 
   const lines = trimmedStart.split('\n');
   const firstLine = lines[0].trim();
 
   if (lines.length === 1) {
+    if (isIncompleteControlTag(upperStart)) {
+      return {
+        isSilence: false,
+        isSmallTalk: false,
+        classification: 'pending',
+        heard: '',
+        answer: '',
+        lineComplete: false,
+      };
+    }
     if (firstLine.startsWith('**H') || firstLine.startsWith('*') || /^Heard:/i.test(firstLine)) {
       const partialHeard = firstLine.replace(/^\*\*Heard:\*\*\s*["“]?/i, '').replace(/["”]$/, '');
-      return { isSilence: false, isSmallTalk: false, heard: partialHeard, answer: '', lineComplete: false };
+      return {
+        isSilence: false,
+        isSmallTalk: false,
+        classification: 'pending',
+        heard: partialHeard,
+        answer: '',
+        lineComplete: false,
+      };
     }
-    return { isSilence: false, isSmallTalk: false, heard: '', answer: trimmedStart, lineComplete: true };
+    if (/^\[QUESTION\]/i.test(firstLine)) {
+      const afterTag = firstLine.replace(/^\[QUESTION\]\s*/i, '');
+      return {
+        isSilence: false,
+        isSmallTalk: false,
+        classification: 'question',
+        heard: '',
+        answer: afterTag,
+        lineComplete: true,
+      };
+    }
+    return {
+      isSilence: false,
+      isSmallTalk: false,
+      classification: 'question',
+      heard: '',
+      answer: trimmedStart,
+      lineComplete: true,
+    };
   }
 
   const heardMatch =
@@ -589,20 +935,55 @@ export function parseSmartAudioOutput(rawText = '') {
     restLines.shift();
   }
 
+  if (restLines.length === 0) {
+    return {
+      isSilence: false,
+      isSmallTalk: false,
+      classification: heardMatch ? 'pending' : 'question',
+      heard,
+      answer: '',
+      lineComplete: !heardMatch,
+    };
+  }
+
   let isSmallTalk = false;
-  if (restLines.length > 0) {
-    const tagLine = restLines[0].trim();
-    if (/^\[SMALLTALK\]/i.test(tagLine)) {
-      isSmallTalk = true;
-      restLines = restLines.slice(1);
-    } else if (/^\[QUESTION\]/i.test(tagLine)) {
-      restLines = restLines.slice(1);
-    }
+  let classification = 'question';
+  const tagLine = restLines[0].trim();
+
+  if (restLines.length === 1 && isIncompleteControlTag(tagLine)) {
+    return {
+      isSilence: false,
+      isSmallTalk: false,
+      classification: 'pending',
+      heard,
+      answer: '',
+      lineComplete: false,
+    };
+  }
+
+  if (/^\[(?:SMALLTALK|IGNORE|NON_QUESTION)\]/i.test(tagLine)) {
+    isSmallTalk = true;
+    classification = 'ignore';
+    restLines = restLines.slice(1);
+  } else if (/^\[SILENCE\]/i.test(tagLine)) {
+    return {
+      isSilence: true,
+      isSmallTalk: false,
+      classification: 'silence',
+      heard: '',
+      answer: '',
+      lineComplete: true,
+    };
+  } else if (/^\[QUESTION\]/i.test(tagLine)) {
+    classification = 'question';
+    const inlineAfterTag = tagLine.replace(/^\[QUESTION\]\s*/i, '');
+    restLines = inlineAfterTag ? [inlineAfterTag, ...restLines.slice(1)] : restLines.slice(1);
   }
 
   return {
     isSilence: false,
     isSmallTalk,
+    classification,
     heard,
     answer: restLines.join('\n').trimStart(),
     lineComplete: true,
@@ -1125,6 +1506,7 @@ async function probeSingleModel(
         ...modelInfo,
         provider,
         available: true,
+        statusCode: 200,
         latencyMs: Math.max(1, Math.round(now - start)),
         error: null,
         isAuthFailure: false,
@@ -1142,6 +1524,7 @@ async function probeSingleModel(
         ...modelInfo,
         provider,
         available: false,
+        statusCode: typeof err?.status === 'number' ? err.status : null,
         latencyMs: Math.max(1, Math.round(now - start)),
         error: summarizeProbeError(err, cleanKey, provider),
         isAuthFailure: isAuthError(err),
@@ -1169,11 +1552,13 @@ async function probeCandidates({
   let nextIdx = 0;
   let completed = 0;
   let availableCount = 0;
+  let unavailableCount = 0;
 
   onProgress?.({
     completed: 0,
     total: candidates.length,
     availableCount: 0,
+    unavailableCount: 0,
     currentModelId: candidates[0]?.id || '',
   });
 
@@ -1194,10 +1579,12 @@ async function probeCandidates({
       results[idx] = probeResult;
       completed++;
       if (probeResult.available) availableCount++;
+      else unavailableCount++;
       onProgress?.({
         completed,
         total: candidates.length,
         availableCount,
+        unavailableCount,
         currentModelId: candidate.id,
         latestResult: probeResult,
       });
@@ -1276,6 +1663,7 @@ export async function discoverAndTestModels(apiKey = '', options = {}) {
       availableModels: [],
       unavailableModels: [],
       allTested: [],
+      checkedAt: Date.now(),
     };
   }
 
@@ -1358,6 +1746,7 @@ export async function discoverAndTestModels(apiKey = '', options = {}) {
           availableModels: vertexAvailable,
           unavailableModels: vertexUnavailable,
           allTested: vertexTested,
+          checkedAt: Date.now(),
           error: null,
         };
       }
@@ -1371,6 +1760,7 @@ export async function discoverAndTestModels(apiKey = '', options = {}) {
       availableModels: [],
       unavailableModels: [],
       allTested: [],
+      checkedAt: Date.now(),
     };
   }
 
@@ -1410,6 +1800,7 @@ export async function discoverAndTestModels(apiKey = '', options = {}) {
     availableModels,
     unavailableModels,
     allTested,
+    checkedAt: Date.now(),
     error: availableModels.length > 0 ? null : firstFailure || listWarning || 'No models available for this API key.',
   };
 }
@@ -1478,10 +1869,8 @@ function isBadArgumentWithThinkingConfig(err, usedThinkingConfig) {
   if (!usedThinkingConfig) return false;
   const msg = (err?.message || '').toLowerCase();
   return (
-    err?.status === 400 ||
-    msg.includes('400') ||
-    msg.includes('invalid argument') ||
-    msg.includes('thinking')
+    err?.status === 400 &&
+    (msg.includes('thinking') || msg.includes('unknown name') || msg.includes('cannot find field'))
   );
 }
 
@@ -1489,13 +1878,80 @@ function isAbortError(err) {
   return err?.name === 'AbortError' || (err?.message || '').toLowerCase().includes('aborted');
 }
 
-async function consumeSseStream(response, signal, onDataLine) {
+function createTimeoutError(message = 'AI request timed out waiting for response') {
+  const err = new Error(message);
+  err.name = 'TimeoutError';
+  err.isTimeout = true;
+  return err;
+}
+
+function createEmptyResponseError(modelId, reason = '') {
+  const suffix = reason ? ` (${reason})` : '';
+  const err = new Error(`Model ${modelId} returned an empty response${suffix}.`);
+  err.isEmptyResponse = true;
+  err.finishReason = reason || null;
+  return err;
+}
+
+function readWithTimeout(reader, timeoutMs, signal) {
+  if (!timeoutMs || timeoutMs <= 0) {
+    return reader.read();
+  }
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(new DOMException('Request aborted', 'AbortError'));
+    };
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      if (signal) signal.removeEventListener('abort', onAbort);
+      try {
+        reader.cancel().catch(() => {});
+      } catch {
+        // ignore
+      }
+      reject(createTimeoutError('AI stream stalled waiting for response'));
+    }, timeoutMs);
+    if (signal) {
+      if (signal.aborted) {
+        settled = true;
+        clearTimeout(timer);
+        reject(new DOMException('Request aborted', 'AbortError'));
+        return;
+      }
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+    reader.read().then(
+      (res) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (signal) signal.removeEventListener('abort', onAbort);
+        resolve(res);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (signal) signal.removeEventListener('abort', onAbort);
+        reject(err);
+      }
+    );
+  });
+}
+
+async function consumeSseStream(response, signal, onDataLine, { firstByteTimeoutMs = 0, idleTimeoutMs = 0 } = {}) {
   if (!response.body) {
     throw new Error('Streaming response body unavailable');
   }
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
+  let receivedChunk = false;
 
   const processLine = (rawLine) => {
     const line = rawLine.trim();
@@ -1508,8 +1964,10 @@ async function consumeSseStream(response, signal, onDataLine) {
   try {
     while (true) {
       if (signal?.aborted) break;
-      const { value, done } = await reader.read();
+      const readTimeout = receivedChunk ? idleTimeoutMs : firstByteTimeoutMs;
+      const { value, done } = await readWithTimeout(reader, readTimeout, signal);
       if (done) break;
+      receivedChunk = true;
       buffer += decoder.decode(value, { stream: true });
       const lines = buffer.split(/\r?\n/);
       buffer = lines.pop() || '';
@@ -1577,7 +2035,7 @@ function normalizePartsToClaudeContent(parts) {
 
 function buildOpenAIMessages(parts) {
   const messages = [{ role: 'system', content: buildSystemInstruction() }];
-  for (const turn of textHistory.slice(-MAX_TEXT_HISTORY_ITEMS)) {
+  for (const turn of getCompactedHistory(currentLatencyId)) {
     const role = turn.role === 'model' ? 'assistant' : 'user';
     const text = (turn.parts || []).map((p) => p.text || '').join('\n').trim();
     if (text) messages.push({ role, content: text });
@@ -1588,7 +2046,7 @@ function buildOpenAIMessages(parts) {
 
 function buildClaudeMessages(parts) {
   const raw = [];
-  for (const turn of textHistory.slice(-MAX_TEXT_HISTORY_ITEMS)) {
+  for (const turn of getCompactedHistory(currentLatencyId)) {
     const role = turn.role === 'model' ? 'assistant' : 'user';
     const text = (turn.parts || []).map((p) => p.text || '').join('\n').trim();
     if (text) raw.push({ role, content: text });
@@ -1610,9 +2068,22 @@ function buildClaudeMessages(parts) {
   return normalized;
 }
 
-async function streamOpenAIModel(modelId, parts, signal, onTextChunk) {
+async function streamOpenAIModel(
+  modelId,
+  parts,
+  signal,
+  onTextChunk,
+  onFinishReason = null,
+  timeouts = {}
+) {
   const profile = getLatencyProfileObj(currentLatencyId);
-  const maxOutputTokens = getTargetMaxOutputTokens(currentModeId, currentLatencyId);
+  const requestedMaxTokens = timeouts.maxOutputTokens ?? getTargetMaxOutputTokens(currentModeId, currentLatencyId);
+  const maxOutputTokens = computeEffectiveMaxOutputTokens({
+    provider: 'openai',
+    modelId,
+    maxOutputTokens: requestedMaxTokens,
+    reasoningEffort: profile.reasoningEffort || null,
+  });
   const messages = buildOpenAIMessages(parts);
 
   for (let attempt = 0; attempt < 2; attempt++) {
@@ -1628,6 +2099,9 @@ async function streamOpenAIModel(modelId, parts, signal, onTextChunk) {
     }
     if (!openaiModelsWithoutTemperature.has(modelId)) {
       body.temperature = profile.temperature;
+    }
+    if (profile.reasoningEffort && supportsOpenAIReasoningEffort(modelId)) {
+      body.reasoning_effort = profile.reasoningEffort;
     }
 
     const res = await fetch(`${OPENAI_API_BASE}/chat/completions`, {
@@ -1653,30 +2127,53 @@ async function streamOpenAIModel(modelId, parts, signal, onTextChunk) {
           openaiModelsUsingLegacyMaxTokens.add(modelId);
           retried = true;
         }
+        if (msg.includes('reasoning_effort')) {
+          openaiModelsWithoutReasoningEffort.add(modelId);
+          retried = true;
+        }
         if (retried) continue;
       }
       throw err;
     }
 
-    await consumeSseStream(res, signal, (payload) => {
-      try {
-        const json = JSON.parse(payload);
-        const delta = json?.choices?.[0]?.delta?.content;
-        if (typeof delta === 'string' && delta) {
-          onTextChunk(delta);
+    await consumeSseStream(
+      res,
+      signal,
+      (payload) => {
+        try {
+          const json = JSON.parse(payload);
+          const delta = json?.choices?.[0]?.delta?.content;
+          if (typeof delta === 'string' && delta) {
+            onTextChunk(delta);
+          }
+          const reason = json?.choices?.[0]?.finish_reason;
+          if (reason) onFinishReason?.(reason);
+        } catch {
+          // ignore partial non-JSON lines
         }
-      } catch {
-        // ignore partial non-JSON lines
-      }
-    });
+      },
+      timeouts
+    );
     return;
   }
 }
 
-async function streamClaudeModel(modelId, parts, signal, onTextChunk) {
+async function streamClaudeModel(
+  modelId,
+  parts,
+  signal,
+  onTextChunk,
+  onFinishReason = null,
+  timeouts = {}
+) {
   const profile = getLatencyProfileObj(currentLatencyId);
-  const maxOutputTokens = getTargetMaxOutputTokens(currentModeId, currentLatencyId);
+  const maxOutputTokens = timeouts.maxOutputTokens ?? getTargetMaxOutputTokens(currentModeId, currentLatencyId);
   const messages = buildClaudeMessages(parts);
+  const cleanSystem = buildSystemInstruction();
+  const systemPayload =
+    cleanSystem.length >= 1024
+      ? [{ type: 'text', text: cleanSystem, cache_control: { type: 'ephemeral' } }]
+      : cleanSystem;
 
   const res = await fetch(`${ANTHROPIC_API_BASE}/messages`, {
     method: 'POST',
@@ -1688,7 +2185,7 @@ async function streamClaudeModel(modelId, parts, signal, onTextChunk) {
     },
     body: JSON.stringify({
       model: modelId,
-      system: buildSystemInstruction(),
+      system: systemPayload,
       max_tokens: maxOutputTokens,
       temperature: Math.min(1, Math.max(0, profile.temperature)),
       messages,
@@ -1701,20 +2198,27 @@ async function streamClaudeModel(modelId, parts, signal, onTextChunk) {
     throw await parseErrorResponse(res, 'Claude stream error');
   }
 
-  await consumeSseStream(res, signal, (payload) => {
-    try {
-      const json = JSON.parse(payload);
-      if (json?.type === 'content_block_delta' && json?.delta?.type === 'text_delta') {
-        const text = json.delta.text;
-        if (text) onTextChunk(text);
-      } else if (json?.type === 'error' && json?.error?.message) {
-        throw new Error(json.error.message);
+  await consumeSseStream(
+    res,
+    signal,
+    (payload) => {
+      try {
+        const json = JSON.parse(payload);
+        if (json?.type === 'content_block_delta' && json?.delta?.type === 'text_delta') {
+          const text = json.delta.text;
+          if (text) onTextChunk(text);
+        } else if (json?.type === 'message_delta' && json?.delta?.stop_reason) {
+          onFinishReason?.(json.delta.stop_reason);
+        } else if (json?.type === 'error' && json?.error?.message) {
+          throw new Error(json.error.message);
+        }
+      } catch (parseErr) {
+        if (parseErr instanceof SyntaxError) return;
+        throw parseErr;
       }
-    } catch (parseErr) {
-      if (parseErr instanceof SyntaxError) return;
-      throw parseErr;
-    }
-  });
+    },
+    timeouts
+  );
 }
 
 async function runStreamWithFallback(parts, onChunk, onMeta) {
@@ -1724,10 +2228,13 @@ async function runStreamWithFallback(parts, onChunk, onMeta) {
 
   const verifiedList = verifiedAvailableByProvider[currentProvider] || [];
   const defaultFallbacks = FALLBACK_MODELS_BY_PROVIDER[currentProvider] || [];
-  const extraFallbacks = verifiedList.length > 0 ? verifiedList : defaultFallbacks;
-  const candidates = Array.from(
-    new Set([currentModelId, ...defaultFallbacks, ...extraFallbacks])
-  ).slice(0, 4);
+  const prioritized =
+    verifiedList.length > 0
+      ? [currentModelId, ...verifiedList, ...defaultFallbacks]
+      : [currentModelId, ...defaultFallbacks];
+  const keyScope = getDemotionScope();
+  const rawCandidates = Array.from(new Set(prioritized.filter(Boolean))).slice(0, 4);
+  const candidates = prioritizeCandidates(keyScope, currentProvider, rawCandidates);
 
   // Electron Zero-Key Main-Process AI Proxy
   if (hasElectronAiBridge()) {
@@ -1752,12 +2259,13 @@ async function runStreamWithFallback(parts, onChunk, onMeta) {
         vertexai: useVertexAI,
         candidateModels: candidates,
         systemInstruction: buildSystemInstruction(),
-        history: textHistory.slice(-MAX_TEXT_HISTORY_ITEMS),
+        history: getCompactedHistory(currentLatencyId),
         parts: parts.map((p) => (typeof p === 'string' ? { text: p } : p)),
         temperature: profile.temperature,
         topP: profile.topP,
         maxOutputTokens,
         thinkingBudget: profile.thinkingBudget,
+        reasoningEffort: profile.reasoningEffort || null,
       });
 
       if (res?.aborted || controller.signal.aborted) {
@@ -1766,7 +2274,10 @@ async function runStreamWithFallback(parts, onChunk, onMeta) {
       if (!res?.ok) {
         throw new Error(res?.error || 'AI stream failed');
       }
-      return res.fullText || '';
+      if (!res.fullText || !res.fullText.trim()) {
+        throw createEmptyResponseError(currentModelId);
+      }
+      return res.fullText;
     } finally {
       if (typeof unsubStream === 'function') unsubStream();
       if (activeAbortController === controller) {
@@ -1779,9 +2290,13 @@ async function runStreamWithFallback(parts, onChunk, onMeta) {
   }
 
   const geminiContents = [
-    ...textHistory.slice(-MAX_TEXT_HISTORY_ITEMS),
+    ...getCompactedHistory(currentLatencyId),
     { role: 'user', parts: parts.map((p) => (typeof p === 'string' ? { text: p } : p)) },
   ];
+
+  const hasMediaPart = Array.isArray(parts) && parts.some((p) => Boolean(p?.inlineData));
+  const firstByteTimeoutMs = hasMediaPart ? DEFAULT_MEDIA_FIRST_BYTE_TIMEOUT_MS : DEFAULT_FIRST_BYTE_TIMEOUT_MS;
+  const idleTimeoutMs = DEFAULT_STREAM_IDLE_TIMEOUT_MS;
 
   let lastErr = null;
   const overallStart = performance.now();
@@ -1791,19 +2306,36 @@ async function runStreamWithFallback(parts, onChunk, onMeta) {
       throw new DOMException('Request aborted', 'AbortError');
     }
 
+    let attemptOverrides = {};
     for (let attempt = 0; attempt < 2; attempt++) {
+      const attemptController = new AbortController();
+      const onParentAbort = () => attemptController.abort();
+      controller.signal.addEventListener('abort', onParentAbort, { once: true });
+
       const geminiConfig =
         currentProvider === 'gemini'
-          ? buildGeminiGenerationConfig(targetModelId, currentModeId, currentLatencyId, controller.signal)
+          ? buildGeminiGenerationConfig(
+              targetModelId,
+              currentModeId,
+              currentLatencyId,
+              attemptController.signal,
+              attemptOverrides
+            )
           : null;
       const usedThinkingConfig = geminiConfig?.thinkingConfig !== undefined;
 
+      let firstByteTimer = null;
       try {
         let fullText = '';
         let ttftMs = null;
+        let finishReason = '';
 
         const handlePiece = (text) => {
-          if (!text || controller.signal.aborted) return;
+          if (!text || controller.signal.aborted || attemptController.signal.aborted) return;
+          if (firstByteTimer) {
+            clearTimeout(firstByteTimer);
+            firstByteTimer = null;
+          }
           if (ttftMs === null) {
             ttftMs = Math.round(performance.now() - overallStart);
             onMeta?.({ ttftMs, modelId: targetModelId, done: false });
@@ -1812,10 +2344,32 @@ async function runStreamWithFallback(parts, onChunk, onMeta) {
           if (onChunk) onChunk(text);
         };
 
+        firstByteTimer = setTimeout(() => {
+          attemptController.abort();
+        }, firstByteTimeoutMs);
+
         if (currentProvider === 'openai') {
-          await streamOpenAIModel(targetModelId, parts, controller.signal, handlePiece);
+          await streamOpenAIModel(
+            targetModelId,
+            parts,
+            attemptController.signal,
+            handlePiece,
+            (r) => {
+              if (r) finishReason = r;
+            },
+            { firstByteTimeoutMs, idleTimeoutMs, ...attemptOverrides }
+          );
         } else if (currentProvider === 'claude') {
-          await streamClaudeModel(targetModelId, parts, controller.signal, handlePiece);
+          await streamClaudeModel(
+            targetModelId,
+            parts,
+            attemptController.signal,
+            handlePiece,
+            (r) => {
+              if (r) finishReason = r;
+            },
+            { firstByteTimeoutMs, idleTimeoutMs, ...attemptOverrides }
+          );
         } else {
           const stream = await genAI.models.generateContentStream({
             model: targetModelId,
@@ -1823,11 +2377,42 @@ async function runStreamWithFallback(parts, onChunk, onMeta) {
             config: geminiConfig,
           });
           for await (const chunk of stream) {
-            if (controller.signal.aborted) break;
+            if (controller.signal.aborted || attemptController.signal.aborted) break;
+            const reason = chunk?.candidates?.[0]?.finishReason || chunk?.promptFeedback?.blockReason;
+            if (reason) finishReason = reason;
             handlePiece(chunk?.text || '');
           }
         }
 
+        if (firstByteTimer) {
+          clearTimeout(firstByteTimer);
+          firstByteTimer = null;
+        }
+
+        if (!fullText.trim()) {
+          if (attemptController.signal.aborted && !controller.signal.aborted) {
+            throw createTimeoutError(`Model ${targetModelId} timed out waiting for first token.`);
+          }
+          if (
+            attempt === 0 &&
+            (finishReason === 'MAX_TOKENS' ||
+              finishReason === 'length' ||
+              (geminiConfig?.thinkingConfig?.thinkingBudget || 0) > 0 ||
+              Boolean(
+                geminiConfig?.thinkingConfig?.thinkingLevel &&
+                  geminiConfig.thinkingConfig.thinkingLevel !== 'MINIMAL'
+              ))
+          ) {
+            attemptOverrides = {
+              maxOutputTokens: Math.min(8192, Math.max(1200, (geminiConfig?.maxOutputTokens || 400) * 2)),
+              ...(!requiresGeminiThinking(targetModelId) ? { thinkingBudget: 0 } : {}),
+            };
+            continue;
+          }
+          throw createEmptyResponseError(targetModelId, finishReason);
+        }
+
+        clearModelDemotion(keyScope, currentProvider, targetModelId);
         const totalMs = Math.round(performance.now() - overallStart);
         onMeta?.({
           ttftMs: ttftMs ?? totalMs,
@@ -1841,12 +2426,21 @@ async function runStreamWithFallback(parts, onChunk, onMeta) {
         }
         return fullText;
       } catch (err) {
-        if (isAbortError(err) || controller.signal.aborted) {
+        if (firstByteTimer) {
+          clearTimeout(firstByteTimer);
+          firstByteTimer = null;
+        }
+        if (controller.signal.aborted || (isAbortError(err) && !err?.isTimeout && !attemptController.signal.aborted)) {
           if (activeAbortController === controller) {
             activeAbortController = null;
           }
           throw err;
         }
+        const effectiveErr =
+          attemptController.signal.aborted && !controller.signal.aborted && isAbortError(err)
+            ? createTimeoutError(`Model ${targetModelId} timed out waiting for response.`)
+            : err;
+
         if (isAuthError(err)) {
           if (activeAbortController === controller) {
             activeAbortController = null;
@@ -1856,12 +2450,19 @@ async function runStreamWithFallback(parts, onChunk, onMeta) {
             { cause: err }
           );
         }
-        lastErr = err;
-        if (currentProvider === 'gemini' && attempt === 0 && isBadArgumentWithThinkingConfig(err, usedThinkingConfig)) {
+        lastErr = effectiveErr;
+        if (
+          currentProvider === 'gemini' &&
+          attempt === 0 &&
+          isBadArgumentWithThinkingConfig(effectiveErr, usedThinkingConfig)
+        ) {
           modelsWithoutThinkingConfig.add(targetModelId);
           continue;
         }
+        markModelDemoted(keyScope, currentProvider, targetModelId, effectiveErr);
         break;
+      } finally {
+        controller.signal.removeEventListener('abort', onParentAbort);
       }
     }
   }
@@ -1906,50 +2507,96 @@ async function transcribeWithOpenAI(openAiKey, audioBase64, mimeType = 'audio/wa
   return '';
 }
 
-async function transcribeWithGeminiClient(geminiClient, audioBase64, mimeType = 'audio/wav', onPartialText = null, signal = null) {
-  const prompt = `Transcribe the COMPLETE English speech in this live call clip verbatim word-for-word from start to end without omitting or summarizing anything.
-- Primary language: English.
-- If there is ONLY silence, breathing, or noise with no intelligible words, reply strictly: [SILENCE]
-- Otherwise output ONLY the clean spoken text (no quotes, no labels, no commentary).`;
+function pickGeminiSttCandidates() {
+  const verifiedGemini = verifiedAvailableByProvider.gemini || [];
+  const raw = [
+    ...(currentProvider === 'gemini' && currentModelId ? [currentModelId] : []),
+    ...verifiedGemini,
+    'gemini-flash-lite-latest',
+    'gemini-flash-latest',
+  ].filter((id) => typeof id === 'string' && id.trim() && /^(?:gemini|gemma)-/i.test(id.trim()));
+  return Array.from(new Set(raw)).slice(0, 5);
+}
 
-  const streamRes = await geminiClient.models.generateContentStream({
-    model: 'gemini-flash-lite-latest',
-    contents: [
-      {
-        role: 'user',
-        parts: [{ inlineData: { data: audioBase64, mimeType } }, { text: prompt }],
-      },
-    ],
-    config: {
-      temperature: 0.0,
-      maxOutputTokens: 280,
-      ...(signal ? { abortSignal: signal } : {}),
-    },
-  });
-  let accumulated = '';
-  for await (const chunk of streamRes) {
+async function transcribeWithGeminiClient(
+  geminiClient,
+  audioBase64,
+  mimeType = 'audio/wav',
+  onPartialText = null,
+  signal = null,
+  candidateModels = null
+) {
+  const prompt = `Transcribe English speech verbatim. If silence/noise only, reply: [SILENCE]. Output text only.`;
+  const modelsToTry =
+    Array.isArray(candidateModels) && candidateModels.length > 0
+      ? candidateModels
+      : pickGeminiSttCandidates();
+
+  let lastErr = null;
+  for (const sttModel of modelsToTry) {
     if (signal?.aborted) break;
-    const part = chunk?.text || '';
-    if (!part) continue;
-    accumulated += part;
-    const cleaned = accumulated.trim();
-    if (cleaned && !/^\[SILENCE/i.test(cleaned)) {
-      onPartialText?.(cleaned);
+    const attemptCtrl = new AbortController();
+    const onParentAbort = () => attemptCtrl.abort();
+    const timeoutId = setTimeout(() => attemptCtrl.abort(), 8000);
+    if (signal) signal.addEventListener('abort', onParentAbort, { once: true });
+
+    try {
+      const thinkingConfig = buildGeminiThinkingConfig(sttModel, 0);
+      const streamRes = await geminiClient.models.generateContentStream({
+        model: sttModel,
+        contents: [
+          {
+            role: 'user',
+            parts: [{ inlineData: { data: audioBase64, mimeType } }, { text: prompt }],
+          },
+        ],
+        config: {
+          temperature: 0.0,
+          maxOutputTokens: 240,
+          ...(thinkingConfig ? { thinkingConfig } : {}),
+          abortSignal: attemptCtrl.signal,
+        },
+      });
+      let accumulated = '';
+      for await (const chunk of streamRes) {
+        if (signal?.aborted || attemptCtrl.signal.aborted) break;
+        const part = chunk?.text || '';
+        if (!part) continue;
+        accumulated += part;
+        const cleaned = accumulated.trim();
+        if (cleaned && !/^\[SILENCE/i.test(cleaned)) {
+          onPartialText?.(cleaned);
+        }
+      }
+      const text = accumulated.trim();
+      if (/^\[SILENCE\]/i.test(text)) {
+        return { isSilence: true, text: '' };
+      }
+      if (!text) {
+        continue;
+      }
+      return { isSilence: false, text };
+    } catch (err) {
+      lastErr = err;
+      if (signal?.aborted || isAuthError(err)) throw err;
+    } finally {
+      clearTimeout(timeoutId);
+      if (signal) signal.removeEventListener('abort', onParentAbort);
     }
   }
-  const text = accumulated.trim();
-  if (!text || /^\[SILENCE\]/i.test(text)) {
-    return { isSilence: true, text: '' };
-  }
-  return { isSilence: false, text };
+  if (lastErr) throw lastErr;
+  return { isSilence: true, text: '' };
 }
 
 /**
  * Lightweight live audio transcription that runs independently of activeAbortController
  * so live captions & dual-track [You] speech capture NEVER interrupt active streaming answers.
  */
-export async function transcribeLiveSnippet(audioBase64, mimeType = 'audio/wav', onPartialText = null, signal = null) {
-  if (!audioBase64) return { isSilence: true, text: '' };
+export async function transcribeLiveSnippet(audioBase64, mimeType = 'audio/wav', onPartialText = null, signal = null, options = {}) {
+  const audioRefId = options?.audioRefId || '';
+  if (!audioBase64 && !audioRefId) return { isSilence: true, text: '' };
+  const isPartial = Boolean(options?.isPartial);
+  const sttCandidates = pickGeminiSttCandidates();
 
   if (hasElectronAiBridge()) {
     if (!hasActiveVaultKey || signal?.aborted) return { isSilence: true, text: '' };
@@ -1972,12 +2619,16 @@ export async function transcribeLiveSnippet(audioBase64, mimeType = 'audio/wav',
       return await window.ghostly.aiTranscribeSnippet({
         requestId,
         provider: currentProvider,
+        modelId: currentProvider === 'gemini' ? currentModelId : '',
+        candidateModels: sttCandidates,
         vertexai: useVertexAI,
-        audioBase64,
+        audioBase64: audioRefId ? '' : audioBase64,
+        audioRefId,
         mimeType,
+        isPartial,
       });
-    } catch {
-      return { isSilence: true, text: '' };
+    } catch (err) {
+      return { isSilence: true, text: '', error: err?.message || null };
     } finally {
       if (typeof unsubPartial === 'function') unsubPartial();
       if (signal) signal.removeEventListener('abort', onAbort);
@@ -1987,7 +2638,7 @@ export async function transcribeLiveSnippet(audioBase64, mimeType = 'audio/wav',
   if (!currentApiKey) return { isSilence: true, text: '' };
   try {
     if (currentProvider === 'gemini' && genAI) {
-      return await transcribeWithGeminiClient(genAI, audioBase64, mimeType, onPartialText, signal);
+      return await transcribeWithGeminiClient(genAI, audioBase64, mimeType, onPartialText, signal, sttCandidates);
     }
 
     const openAiKey = currentProvider === 'openai' ? currentApiKey : providerKeyMap.openai;
@@ -2001,21 +2652,94 @@ export async function transcribeLiveSnippet(audioBase64, mimeType = 'audio/wav',
     if (providerKeyMap.gemini) {
       const fallbackGemini = createGeminiClient(providerKeyMap.gemini, false);
       if (fallbackGemini) {
-        return await transcribeWithGeminiClient(fallbackGemini, audioBase64, mimeType, onPartialText, signal);
+        return await transcribeWithGeminiClient(fallbackGemini, audioBase64, mimeType, onPartialText, signal, sttCandidates);
       }
     }
 
     return { isSilence: true, text: '' };
-  } catch {
-    return { isSilence: true, text: '' };
+  } catch (err) {
+    return { isSilence: true, text: '', error: err?.message || null };
   }
 }
 
-export async function sendMessage(message, onChunk, onMeta) {
+export async function sendMessage(message, onChunk, onMeta, options = {}) {
   if (!isInitialized()) throw new Error('AI not initialized. Set your API key first.');
+  const { skipCache = false, cacheQuestionKey = null } = options || {};
+  const cacheInput = cacheQuestionKey || message;
+  const cacheKey = buildAnswerCacheKey(cacheInput, buildSystemInstruction());
+  if (!skipCache && cacheKey) {
+    const cachedAnswer = readCachedAnswer(cacheKey);
+    if (cachedAnswer) {
+      abortActiveGeneration();
+      onMeta?.({ ttftMs: 1, totalMs: 1, modelId: currentModelId, done: true, cached: true });
+      onChunk?.(cachedAnswer);
+      pushTextHistoryTurn(message, cachedAnswer);
+      return cachedAnswer;
+    }
+  }
+
   const fullText = await runStreamWithFallback([message], onChunk, onMeta);
+  if (cacheKey && fullText?.trim()) {
+    writeCachedAnswer(cacheKey, fullText);
+  }
   pushTextHistoryTurn(message, fullText);
   return fullText;
+}
+
+/**
+ * Background speculative pre-fetch into answerCache without interrupting active streaming.
+ * Enables ~1ms instant answers when clicking predicted follow-up questions.
+ */
+export async function prefetchAnswer(questionText, { signal = null } = {}) {
+  if (!isInitialized()) return false;
+  const clean = String(questionText || '').trim();
+  if (!clean) return false;
+
+  const sysInstruction = buildSystemInstruction();
+  const cacheKey = buildAnswerCacheKey(clean, sysInstruction);
+  if (!cacheKey || readCachedAnswer(cacheKey)) return true;
+  if (signal?.aborted) return false;
+
+  const profile = getLatencyProfileObj(currentLatencyId);
+  const maxOutputTokens = getTargetMaxOutputTokens(currentModeId, currentLatencyId);
+  const verifiedList = verifiedAvailableByProvider[currentProvider] || [];
+  const defaultFallbacks = FALLBACK_MODELS_BY_PROVIDER[currentProvider] || [];
+  const candidates = Array.from(new Set([currentModelId, ...verifiedList, ...defaultFallbacks].filter(Boolean))).slice(0, 3);
+
+  if (hasElectronAiBridge() && typeof window.ghostly?.aiSuggestQuestions === 'function') {
+    const requestId = nextRequestId('prefetch');
+    const onAbort = () => {
+      window.ghostly.aiRequestAbort?.(requestId).catch(() => {});
+    };
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+    try {
+      const res = await window.ghostly.aiSuggestQuestions({
+        requestId,
+        provider: currentProvider,
+        modelId: currentModelId,
+        vertexai: useVertexAI,
+        candidateModels: candidates,
+        systemInstruction: sysInstruction,
+        history: getCompactedHistory(currentLatencyId),
+        parts: [{ text: clean }],
+        temperature: profile.temperature,
+        topP: profile.topP,
+        maxOutputTokens,
+        thinkingBudget: profile.thinkingBudget,
+        reasoningEffort: profile.reasoningEffort || null,
+      });
+      if (res?.ok && res.fullText?.trim() && !signal?.aborted) {
+        writeCachedAnswer(cacheKey, res.fullText);
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
+    } finally {
+      if (signal) signal.removeEventListener('abort', onAbort);
+    }
+  }
+  return false;
 }
 
 export async function sendWithScreenshot(message, screenshotInput, onChunk, onMeta) {
@@ -2068,24 +2792,41 @@ export async function sendWithScreenshot(message, screenshotInput, onChunk, onMe
 export async function sendAudioTurn(audioBase64, mimeType = 'audio/wav', onChunk, onMeta, options = {}) {
   if (!isInitialized()) throw new Error('AI not initialized. Set your API key first.');
 
-  const { triggerMode = 'auto', transcriptContext = '' } = options;
+  const { triggerMode = 'auto', transcriptContext = '', audioRefId = '' } = options;
   const ctxBlock = transcriptContext.trim()
     ? `\nRECENT LIVE CALL TRANSCRIPT CONTEXT:\n${transcriptContext.trim()}\n`
     : '';
 
   if (currentProvider !== 'gemini') {
-    const transcription = await transcribeLiveSnippet(audioBase64, mimeType);
+    const transcription = await transcribeLiveSnippet(audioBase64, mimeType, null, null, { audioRefId });
+    if (transcription?.error) {
+      throw new Error(transcription.error);
+    }
     if (transcription.isSilence || !transcription.text) {
       return '[SILENCE]';
     }
     const heardText = transcription.text;
+    if (triggerMode === 'smart') {
+      const localCheck = classifyUtteranceIntent(heardText, { transcriptContext });
+      if (localCheck.intent === 'silence') {
+        return '[SILENCE]';
+      }
+      if (localCheck.intent === 'ignore') {
+        const ignoredOut = `**Heard:** "${heardText}"\n[IGNORE]`;
+        onChunk?.(ignoredOut);
+        return ignoredOut;
+      }
+    }
+
     const textPrompt =
       triggerMode === 'smart'
         ? `Spoken transcript from live interview/meeting: "${heardText}"${ctxBlock}
-Follow this EXACT output format:
+Classify strictly whether this contains a genuine question/task to answer vs casual/non-question communication.
+Follow this EXACT format:
 Line 1: **Heard:** "${heardText}"
-Line 2: Output [SMALLTALK] if this is ONLY greetings, mic checks ("can you hear me?"), filler ("okay", "mm-hmm", "let me share my screen"), or pleasantries with NO interview question or technical/behavioral prompt. Otherwise output [QUESTION].
-Line 3+ (ONLY if Line 2 was [QUESTION]): Give the direct, high-relevance interview answer tailored to the Candidate Resume, Target JD, active Mode, and recent conversation/transcript context.`
+Line 2: Output [IGNORE] for ANY greetings, farewells, mic/screen checks ("can you hear me?", "see my screen?"), backchannels ("okay", "got it", "makes sense"), scheduling/logistics, meta-narration ("let me open the doc", "moving on"), or statements/comments that do NOT ask a question or request an answer. Stop immediately after [IGNORE].
+Output [QUESTION] ONLY if the speaker asks an interview/technical/behavioral/coding/design/follow-up question or gives a problem/prompt expecting an answer.
+Line 3+ (ONLY if Line 2 is [QUESTION]): Direct, high-relevance interview answer tailored to Candidate Resume, Target JD, Mode, and transcript context.`
         : `Spoken transcript from live interview/meeting: "${heardText}"${ctxBlock}
 1. Line 1 MUST be: **Heard:** "${heardText}"
 2. Immediately on the next line (after one blank line), give the direct, high-relevance interview answer tailored to the Candidate Resume, Target JD, active Mode, and recent conversation history above.`;
@@ -2098,26 +2839,31 @@ Line 3+ (ONLY if Line 2 was [QUESTION]): Give the direct, high-relevance intervi
     return fullText;
   }
 
-  const audioPart = {
-    inlineData: {
-      data: audioBase64,
-      mimeType,
-    },
-  };
+  const audioPart =
+    audioRefId && hasElectronAiBridge()
+      ? { inlineAudioRef: { id: audioRefId, mimeType } }
+      : {
+          inlineData: {
+            data: audioBase64,
+            mimeType,
+          },
+        };
 
   const prompt =
     triggerMode === 'smart'
-      ? `Listen to this live interview/meeting audio clip.${ctxBlock}
-- If there is ONLY silence, noise, breathing, or unintelligible sound, reply strictly: [SILENCE]
-- Otherwise follow this EXACT output format:
-  Line 1: **Heard:** "<complete verbatim word-for-word transcription of what the speaker said>"
-  Line 2: Output [SMALLTALK] if this is ONLY greetings, mic checks ("can you hear me?"), filler ("okay", "mm-hmm", "let me share my screen"), or pleasantries with NO interview question or technical/behavioral prompt. Otherwise output [QUESTION].
-  Line 3+ (ONLY if Line 2 was [QUESTION]): Give the direct, high-relevance interview answer tailored to the Candidate Resume, Target JD, active Mode, and recent conversation/transcript context.`
-      : `Listen to this live interview/meeting audio clip.${ctxBlock}
-- If there is ONLY silence, background noise, breathing, or brief filler ("uh", "okay") with no clear question or topic, reply strictly: [SILENCE]
-- Otherwise:
-  1. Line 1 MUST be: **Heard:** "<complete verbatim word-for-word transcription of what the speaker asked or said>"
-  2. Immediately on the next line (after one blank line), give the direct, high-relevance interview answer tailored to the Candidate Resume, Target JD, active Mode, and recent conversation history above.`;
+      ? `Live interview audio.${ctxBlock}
+If silence/noise/unintelligible only: [SILENCE]
+Else:
+Line 1: **Heard:** "<verbatim speech>"
+Line 2: [IGNORE] if greetings, mic/screen checks ("can you hear me?", "on mute"), filler/backchannels ("okay", "got it", "sure"), logistics/narration ("sharing my screen", "let's start", "we use React"), or statements with NO question/task to answer — stop immediately after [IGNORE].
+Output [QUESTION] ONLY for real direct, indirect, technical, behavioral, coding, design, or follow-up questions/prompts needing an answer.
+Line 3+ (ONLY if [QUESTION]): Direct interview answer.`
+      : `Live interview audio.${ctxBlock}
+If silence/noise/filler only: [SILENCE]
+Else:
+Line 1: **Heard:** "<verbatim speech>"
+
+Direct interview answer.`;
 
   const fullText = await runStreamWithFallback([audioPart, prompt], onChunk, onMeta);
   const parsed = parseSmartAudioOutput(fullText);
@@ -2128,13 +2874,16 @@ Line 3+ (ONLY if Line 2 was [QUESTION]): Give the direct, high-relevance intervi
   return fullText;
 }
 
-export async function answerFromTranscript(questionText, transcriptContext = '', onChunk, onMeta) {
+export async function answerFromTranscript(questionText, transcriptContext = '', onChunk, onMeta, options = {}) {
   if (!isInitialized()) throw new Error('AI not initialized. Set your API key first.');
   const ctxSection = transcriptContext.trim()
     ? `[RECENT CALL TRANSCRIPT]:\n${transcriptContext.trim()}\n\n`
     : '';
   const prompt = `${ctxSection}[TARGET QUESTION / PROMPT TO ANSWER NOW]: "${questionText}"\nGive an optimal, high-relevance answer tailored to my Resume & Target Role that I can speak aloud right now:`;
-  return sendMessage(prompt, onChunk, onMeta);
+  return sendMessage(prompt, onChunk, onMeta, {
+    ...(options || {}),
+    cacheQuestionKey: `${transcriptContext.trim()}::${questionText}`,
+  });
 }
 
 export function resetChat(seedMessages = []) {
@@ -2152,4 +2901,215 @@ export async function sendInterviewQuestion(questionText, onChunk, onMeta) {
   if (!isInitialized()) throw new Error('AI not initialized. Set your API key first.');
   const prompt = `[INTERVIEW QUESTION]: "${questionText}"\nGive an optimal, structured answer I can speak aloud right now:`;
   return sendMessage(prompt, onChunk, onMeta);
+}
+
+function buildFollowUpCacheKey(cleanQuestion, recentQuestions = []) {
+  const normQ = normalizeQuestionForCompare(cleanQuestion);
+  if (!normQ) return '';
+  const recentHash = hashTextFast(
+    (Array.isArray(recentQuestions) ? recentQuestions : [])
+      .map((q) => normalizeQuestionForCompare(q))
+      .filter(Boolean)
+      .slice(-3)
+      .join('|')
+  );
+  const contextHash = hashTextFast(
+    `${(userResume || '').slice(0, 600)}|${(userJobDescription || '').slice(0, 400)}`
+  );
+  return `${currentProvider}|${currentModeId}|${contextHash}|${recentHash}|${hashTextFast(normQ)}|${normQ.slice(0, 100)}`;
+}
+
+function pickFastSuggestionCandidates() {
+  const verified = verifiedAvailableByProvider[currentProvider] || [];
+  const defaults = FALLBACK_MODELS_BY_PROVIDER[currentProvider] || [];
+  const preferredFast =
+    currentProvider === 'openai'
+      ? ['gpt-4o-mini', 'gpt-4.1-mini']
+      : currentProvider === 'claude'
+      ? ['claude-haiku-4-5-20251001', 'claude-3-5-haiku-latest']
+      : ['gemini-flash-lite-latest', 'gemini-flash-latest'];
+
+  const ordered = [];
+  for (const id of preferredFast) {
+    if (verified.length === 0 || verified.includes(id)) {
+      ordered.push(id);
+    }
+  }
+  ordered.push(currentModelId, ...defaults, ...verified);
+  return Array.from(new Set(ordered.filter(Boolean))).slice(0, 4);
+}
+
+function buildFollowUpSystemInstruction() {
+  let sys = `You are an expert technical & behavioral interview strategist predicting what the interviewer is most likely to ask NEXT while the candidate is answering the current question.`;
+  const trimmedResume = (userResume || '').trim();
+  const trimmedJD = (userJobDescription || '').trim();
+  if (trimmedResume) {
+    sys += `\nCandidate background summary:\n${trimmedResume.slice(0, 1800)}`;
+  }
+  if (trimmedJD) {
+    sys += `\nTarget role summary:\n${trimmedJD.slice(0, 1000)}`;
+  }
+  return sys;
+}
+
+export async function predictFollowUpQuestions({
+  question = '',
+  answerSnippet = '',
+  recentQuestions = [],
+  signal = null,
+  forceRefresh = false,
+} = {}) {
+  if (!isInitialized()) {
+    return { questions: [], cached: false, sourceQuestion: '', latencyMs: 0 };
+  }
+  const cleanQ = extractCoreQuestionText(question);
+  if (!cleanQ && !String(answerSnippet || '').trim()) {
+    return { questions: [], cached: false, sourceQuestion: '', latencyMs: 0 };
+  }
+
+  const cacheKey = buildFollowUpCacheKey(cleanQ || answerSnippet.slice(0, 120), recentQuestions);
+  if (!forceRefresh && cacheKey && followUpCache.has(cacheKey)) {
+    const entry = followUpCache.get(cacheKey);
+    if (Date.now() - entry.createdAt <= ANSWER_CACHE_TTL_MS && Array.isArray(entry.questions) && entry.questions.length > 0) {
+      followUpCache.delete(cacheKey);
+      followUpCache.set(cacheKey, entry);
+      return {
+        questions: entry.questions,
+        cached: true,
+        sourceQuestion: cleanQ,
+        latencyMs: 1,
+      };
+    }
+    followUpCache.delete(cacheKey);
+  }
+
+  const start = performance.now();
+  const candidates = pickFastSuggestionCandidates();
+  const primaryModel = candidates[0] || currentModelId;
+  const systemInstruction = buildFollowUpSystemInstruction();
+  const userPrompt = buildFollowUpPrompt({
+    question: cleanQ,
+    answerSnippet,
+    recentQuestions,
+    interviewMode: currentModeId,
+  });
+
+  let rawOutput;
+
+  if (hasElectronAiBridge() && typeof window.ghostly?.aiSuggestQuestions === 'function') {
+    const requestId = nextRequestId('sugg');
+    const onAbort = () => {
+      window.ghostly.aiRequestAbort?.(requestId).catch(() => {});
+    };
+    if (signal) {
+      if (signal.aborted) {
+        throw new DOMException('Request aborted', 'AbortError');
+      }
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+    try {
+      const res = await window.ghostly.aiSuggestQuestions({
+        requestId,
+        provider: currentProvider,
+        modelId: primaryModel,
+        vertexai: useVertexAI,
+        candidateModels: candidates,
+        systemInstruction,
+        history: [],
+        parts: [{ text: userPrompt }],
+        temperature: 0.35,
+        topP: 0.9,
+        maxOutputTokens: 300,
+        thinkingBudget: 0,
+        reasoningEffort: 'low',
+      });
+      if (res?.aborted || signal?.aborted) {
+        throw new DOMException('Request aborted', 'AbortError');
+      }
+      if (!res?.ok) {
+        throw new Error(res?.error || 'Failed to generate follow-up questions');
+      }
+      rawOutput = res.fullText || '';
+    } finally {
+      if (signal) signal.removeEventListener('abort', onAbort);
+    }
+  } else if (currentProvider === 'gemini' && genAI) {
+    const response = await genAI.models.generateContent({
+      model: primaryModel,
+      contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
+      config: {
+        systemInstruction,
+        temperature: 0.35,
+        topP: 0.9,
+        maxOutputTokens: 300,
+        ...(buildGeminiThinkingConfig(primaryModel, 0) ? { thinkingConfig: buildGeminiThinkingConfig(primaryModel, 0) } : {}),
+        ...(signal ? { abortSignal: signal } : {}),
+      },
+    });
+    rawOutput = response?.text || '';
+  } else if (currentProvider === 'openai' && currentApiKey) {
+    const res = await fetch(`${OPENAI_API_BASE}/chat/completions`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${currentApiKey}`,
+      },
+      body: JSON.stringify({
+        model: primaryModel,
+        messages: [
+          { role: 'system', content: systemInstruction },
+          { role: 'user', content: userPrompt },
+        ],
+        temperature: 0.35,
+        max_tokens: 300,
+      }),
+      signal,
+    });
+    if (!res.ok) throw await parseErrorResponse(res, 'OpenAI suggestion error');
+    const data = await res.json();
+    rawOutput = data?.choices?.[0]?.message?.content || '';
+  } else if (currentProvider === 'claude' && currentApiKey) {
+    const res = await fetch(`${ANTHROPIC_API_BASE}/messages`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-api-key': currentApiKey,
+        'anthropic-version': ANTHROPIC_VERSION,
+        'anthropic-dangerous-direct-browser-access': 'true',
+      },
+      body: JSON.stringify({
+        model: primaryModel,
+        system: systemInstruction,
+        max_tokens: 300,
+        temperature: 0.35,
+        messages: [{ role: 'user', content: userPrompt }],
+      }),
+      signal,
+    });
+    if (!res.ok) throw await parseErrorResponse(res, 'Claude suggestion error');
+    const data = await res.json();
+    rawOutput = (data?.content || []).map((c) => c?.text || '').join('\n');
+  } else {
+    throw new Error('Suggestion service unavailable');
+  }
+
+  const parsed = parseSuggestedQuestions(rawOutput, {
+    excludeQuestions: [cleanQ, ...(Array.isArray(recentQuestions) ? recentQuestions : [])],
+  });
+  const latencyMs = Math.max(1, Math.round(performance.now() - start));
+
+  if (cacheKey && parsed.length > 0) {
+    followUpCache.set(cacheKey, { questions: parsed, createdAt: Date.now() });
+    if (followUpCache.size > MAX_ANSWER_CACHE_SIZE) {
+      const oldestKey = followUpCache.keys().next().value;
+      if (oldestKey) followUpCache.delete(oldestKey);
+    }
+  }
+
+  return {
+    questions: parsed,
+    cached: false,
+    sourceQuestion: cleanQ,
+    latencyMs,
+  };
 }

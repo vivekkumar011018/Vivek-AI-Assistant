@@ -152,3 +152,53 @@ export async function stitchScreenshotsVertically(dataUrls, maxWidth = 1440) {
     releaseCanvas(canvas);
   }
 }
+
+/**
+ * Builds the send payload when submitting staged screenshots (via Send, Enter,
+ * ⚡ Solve, or Smart Trigger), preserving any optional query typed by the user.
+ */
+export function resolveQueuedSnapSubmission(userInput = "", queuedScreenshots = []) {
+  const cleanText = typeof userInput === "string" ? userInput.trim() : "";
+  const list = Array.isArray(queuedScreenshots) ? queuedScreenshots.filter(Boolean) : [];
+  return {
+    text: cleanText,
+    screenshots: list,
+    hasPayload: list.length > 0 || cleanText.length > 0,
+  };
+}
+
+/**
+ * Decides what Cmd/Ctrl+Shift+Enter (Smart Trigger) should execute without
+ * dropping any optional query text typed alongside staged screenshots.
+ */
+export function resolveSmartTriggerPlan({
+  isLoading = false,
+  queuedScreenshots = [],
+  inputText = "",
+  isEarListening = false,
+} = {}) {
+  const cleanText = typeof inputText === "string" ? inputText.trim() : "";
+  const shots = Array.isArray(queuedScreenshots) ? queuedScreenshots.filter(Boolean) : [];
+  if (shots.length > 0 && !isLoading) {
+    return { action: "solve-queued", text: cleanText, screenshots: shots };
+  }
+  if (isEarListening) {
+    return { action: "answer-ear", text: "", screenshots: [] };
+  }
+  if (!isLoading) {
+    return { action: "capture-and-solve", text: cleanText, screenshots: [] };
+  }
+  return { action: "noop", text: "", screenshots: [] };
+}
+
+/**
+ * User-facing status notice shown when a screenshot is staged for optional
+ * follow-up querying or multi-part stacking.
+ */
+export function getCaptureStageHint(snapCount, modSLabel = "⌘S") {
+  const count = Number(snapCount) || 1;
+  if (count <= 1) {
+    return `📸 Screen attached — type an optional query below, click ⚡ Solve / ↑ Send, or press ${modSLabel} to stack`;
+  }
+  return `✅ Part #${count} stacked — type an optional query or click ⚡ Solve All (${count})`;
+}

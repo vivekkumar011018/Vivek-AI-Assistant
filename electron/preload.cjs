@@ -56,6 +56,7 @@ contextBridge.exposeInMainWorld('ghostly', {
 
   // ─── Opacity / Transparency ──────────────────────────────────────
   setWindowOpacity: (opacity) => ipcRenderer.invoke('set-window-opacity', opacity),
+  setSidePanelWidth: (widthPx) => ipcRenderer.invoke('set-side-panel-width', widthPx),
 
   // ─── Zero-Key API Vault & Settings Management ──────────────────────
   saveApiKeys: (payload) => ipcRenderer.invoke('save-api-keys', payload),
@@ -81,6 +82,7 @@ contextBridge.exposeInMainWorld('ghostly', {
     ipcRenderer.on('ai-transcribe-partial', handler);
     return () => ipcRenderer.removeListener('ai-transcribe-partial', handler);
   },
+  aiSuggestQuestions: (payload) => ipcRenderer.invoke('ai-suggest-questions', payload),
   aiRequestAbort: (requestId) => ipcRenderer.invoke('ai-request-abort', requestId),
   aiWarmup: (provider) => ipcRenderer.invoke('ai-warmup', provider),
 
@@ -100,7 +102,7 @@ contextBridge.exposeInMainWorld('ghostly', {
   },
 
   // ─── Screen Capture ──────────────────────────────────────────────
-  captureScreen: () => ipcRenderer.invoke('capture-screen'),
+  captureScreen: (options) => ipcRenderer.invoke('capture-screen', options),
   openScreenPermissionSettings: () => ipcRenderer.invoke('open-screen-permission-settings'),
   openImageExternally: (dataUrl) => ipcRenderer.invoke('open-image-externally', dataUrl),
   copyImageToClipboard: (dataUrl) => ipcRenderer.invoke('copy-image-to-clipboard', dataUrl),
@@ -127,6 +129,7 @@ contextBridge.exposeInMainWorld('ghostly', {
   stopSystemAudio: () => ipcRenderer.invoke('stop-system-audio'),
   forceSystemAudioTrigger: () => ipcRenderer.invoke('force-system-audio-trigger'),
   setAudioVadConfig: (config) => ipcRenderer.invoke('set-audio-vad-config', config),
+  setAudioEndpointHint: (payload) => ipcRenderer.invoke('set-audio-endpoint-hint', payload),
   onSystemAudioLevel: (callback) => {
     const handler = (_event, payload) => callback(payload);
     ipcRenderer.on('system-audio-level', handler);
@@ -151,6 +154,32 @@ contextBridge.exposeInMainWorld('ghostly', {
     const handler = (_event, msg) => callback(msg);
     ipcRenderer.on('system-audio-error', handler);
     return () => ipcRenderer.removeListener('system-audio-error', handler);
+  },
+
+  // ─── Tier 2: Real-Time Deepgram Streaming STT ───────────────────
+  liveSttStart: (options) => ipcRenderer.invoke('live-stt-start', options),
+  liveSttSendPcm: (pcmBytes) => ipcRenderer.invoke('live-stt-pcm', pcmBytes),
+  liveSttStop: () => ipcRenderer.invoke('live-stt-stop'),
+  liveSttForceFinalize: () => ipcRenderer.invoke('live-stt-force-finalize'),
+  onLiveSttStatus: (callback) => {
+    const handler = (_event, payload) => callback(payload);
+    ipcRenderer.on('live-stt-status', handler);
+    return () => ipcRenderer.removeListener('live-stt-status', handler);
+  },
+  onLiveSttInterim: (callback) => {
+    const handler = (_event, payload) => callback(payload);
+    ipcRenderer.on('live-stt-interim', handler);
+    return () => ipcRenderer.removeListener('live-stt-interim', handler);
+  },
+  onLiveSttFinal: (callback) => {
+    const handler = (_event, payload) => callback(payload);
+    ipcRenderer.on('live-stt-final', handler);
+    return () => ipcRenderer.removeListener('live-stt-final', handler);
+  },
+  onLiveSttError: (callback) => {
+    const handler = (_event, msg) => callback(msg);
+    ipcRenderer.on('live-stt-error', handler);
+    return () => ipcRenderer.removeListener('live-stt-error', handler);
   },
 
   onScreenshotError: (callback) => {

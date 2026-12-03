@@ -1,10 +1,18 @@
 import AVATAR_DATA_URL from "./assets/avatar";
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import './App.css';
 import ChatView from './components/ChatView';
 import SettingsView from './components/SettingsView';
+import FollowUpSidebar from './components/FollowUpSidebar';
 import StealthTooltip from './components/StealthTooltip';
 import { modShortcut } from './utils/platform';
+import {
+  DEFAULT_ANSWER_BOX_WIDTH,
+  DEFAULT_ANSWER_BOX_MAX_HEIGHT,
+  clampAnswerBoxWidth,
+  clampAnswerBoxMaxHeight,
+  computeAnswerBoxStyleVars,
+} from './utils/answerBoxLayout';
 import meetingEar from './services/meetingEar';
 import {
   PROVIDER_MODELS,
@@ -12,6 +20,8 @@ import {
   getActiveModelInfo,
   setInterviewMode,
   setLatencyMode,
+  setResponseTuning,
+  setUserContext,
 } from './ai';
 
 const EMPTY_HAS_KEYS = { gemini: false, openai: false, claude: false };
@@ -21,16 +31,31 @@ const DEFAULT_MODELS_BY_PROVIDER = {
   openai: PROVIDER_MODELS.openai,
   claude: PROVIDER_MODELS.claude,
 };
+const DEFAULT_UNAVAILABLE_BY_PROVIDER = {
+  gemini: [],
+  openai: [],
+  claude: [],
+};
 
 function App() {
   const [view, setView] = useState('chat'); // 'chat' | 'settings'
   const [activeProvider, setActiveProvider] = useState('gemini');
   const [hasKeysByProvider, setHasKeysByProvider] = useState(EMPTY_HAS_KEYS);
   const [keyHintsByProvider, setKeyHintsByProvider] = useState(EMPTY_KEY_HINTS);
+  const [hasDeepgramKey, setHasDeepgramKey] = useState(false);
+  const [deepgramKeyHint, setDeepgramKeyHint] = useState('');
   const [selectedModel, setSelectedModel] = useState('gemini-flash-lite-latest');
   const [vertexai, setVertexai] = useState(false);
   const [availableModelsByProvider, setAvailableModelsByProvider] = useState(DEFAULT_MODELS_BY_PROVIDER);
-  const [opacity, setOpacity] = useState(82); // 15 to 100 (percentage)
+  const [unavailableModelsByProvider, setUnavailableModelsByProvider] = useState(DEFAULT_UNAVAILABLE_BY_PROVIDER);
+  const [opacity, setOpacity] = useState(82); // 15 to 98 (outer window percentage)
+  const [savedOpacity, setSavedOpacity] = useState(82);
+  const [responseOpacity, setResponseOpacity] = useState(82); // 15 to 98 (answer box percentage)
+  const [savedResponseOpacity, setSavedResponseOpacity] = useState(82);
+  const [answerBoxWidth, setAnswerBoxWidth] = useState(DEFAULT_ANSWER_BOX_WIDTH);
+  const [savedAnswerBoxWidth, setSavedAnswerBoxWidth] = useState(DEFAULT_ANSWER_BOX_WIDTH);
+  const [answerBoxMaxHeight, setAnswerBoxMaxHeight] = useState(DEFAULT_ANSWER_BOX_MAX_HEIGHT);
+  const [savedAnswerBoxMaxHeight, setSavedAnswerBoxMaxHeight] = useState(DEFAULT_ANSWER_BOX_MAX_HEIGHT);
   const [resume, setResume] = useState('');
   const [resumeFileName, setResumeFileName] = useState('');
   const [jobDescription, setJobDescription] = useState('');
@@ -40,17 +65,29 @@ function App() {
   const [responseTone, setResponseTone] = useState('natural');
   const [earTriggerMode, setEarTriggerModeState] = useState('smart');
   const [customInstructions, setCustomInstructions] = useState('');
-  const [autoSnapSolve, setAutoSnapSolve] = useState(false);
 
   const [status, setStatus] = useState({
     text: 'P',
-    color: '#4ade80',
-    bg: 'rgba(34, 197, 94, 0.2)',
+    color: '#34d399',
+    bg: 'rgba(16, 185, 129, 0.16)',
     title: 'Screen Protection Active (Hidden from Meet, Teams, Zoom, Screenshots)',
   });
   const [isReady, setIsReady] = useState(false);
   const [isLogoMode, setIsLogoMode] = useState(false);
   const [isGazeMode, setIsGazeMode] = useState(false);
+  const [isSuggestOpen, setIsSuggestOpen] = useState(true);
+  const [isSuggestMinimized, setIsSuggestMinimized] = useState(false);
+  const [isMainLoading, setIsMainLoading] = useState(false);
+  const [followUpState, setFollowUpState] = useState({
+    baseQuestion: '',
+    suggestions: [],
+    isLoading: false,
+    error: '',
+    latencyMs: null,
+    cached: false,
+  });
+  const userDismissedSuggestRef = useRef(false);
+  const chatFollowUpActionsRef = useRef(null);
 
   // Load Zero-Key Vault metadata (hasKeys + masked hints) and preferences on startup
   useEffect(() => {
@@ -66,6 +103,8 @@ function App() {
           openai: vaultData?.keyHints?.openai || '',
           claude: vaultData?.keyHints?.claude || '',
         };
+        setHasDeepgramKey(Boolean(vaultData?.hasDeepgramKey));
+        setDeepgramKeyHint(vaultData?.deepgramKeyHint || '');
         const savedProvider =
           vaultData?.activeProvider && savedHasKeys[vaultData.activeProvider]
             ? vaultData.activeProvider
@@ -78,6 +117,9 @@ function App() {
             : 'gemini';
 
         const savedOpacity = vaultData?.opacity ?? 82;
+        const savedResponseOpacity = vaultData?.responseOpacity ?? savedOpacity;
+        const savedBoxW = clampAnswerBoxWidth(vaultData?.answerBoxWidth, DEFAULT_ANSWER_BOX_WIDTH);
+        const savedBoxH = clampAnswerBoxMaxHeight(vaultData?.answerBoxMaxHeight, DEFAULT_ANSWER_BOX_MAX_HEIGHT);
         const savedResume = vaultData?.resume || '';
         const savedResumeFile = vaultData?.resumeFileName || '';
         const savedJD = vaultData?.jobDescription || '';
@@ -87,30 +129,48 @@ function App() {
         const savedTone = vaultData?.responseTone || 'natural';
         const savedTrigger = vaultData?.earTriggerMode || 'smart';
         const savedCustom = vaultData?.customInstructions || '';
-        const savedAutoSnap = !!vaultData?.autoSnapSolve;
         const savedVertexai = Boolean(vaultData?.vertexai);
 
+        const savedUnavailableMap = {
+          gemini: Array.isArray(vaultData?.unavailableModelsByProvider?.gemini)
+            ? vaultData.unavailableModelsByProvider.gemini
+            : [],
+          openai: Array.isArray(vaultData?.unavailableModelsByProvider?.openai)
+            ? vaultData.unavailableModelsByProvider.openai
+            : [],
+          claude: Array.isArray(vaultData?.unavailableModelsByProvider?.claude)
+            ? vaultData.unavailableModelsByProvider.claude
+            : [],
+        };
+
+        const resolveSavedModels = (p) => {
+          const savedList = vaultData?.availableModelsByProvider?.[p];
+          if (Array.isArray(savedList) && (savedList.length > 0 || savedUnavailableMap[p].length > 0)) {
+            return savedList;
+          }
+          if (p === 'gemini' && Array.isArray(vaultData?.availableModels) && vaultData.availableModels.length > 0 && savedProvider === 'gemini') {
+            return vaultData.availableModels;
+          }
+          return PROVIDER_MODELS[p];
+        };
+
         const savedModelsMap = {
-          gemini:
-            Array.isArray(vaultData?.availableModelsByProvider?.gemini) && vaultData.availableModelsByProvider.gemini.length > 0
-              ? vaultData.availableModelsByProvider.gemini
-              : Array.isArray(vaultData?.availableModels) && vaultData.availableModels.length > 0 && savedProvider === 'gemini'
-              ? vaultData.availableModels
-              : PROVIDER_MODELS.gemini,
-          openai:
-            Array.isArray(vaultData?.availableModelsByProvider?.openai) && vaultData.availableModelsByProvider.openai.length > 0
-              ? vaultData.availableModelsByProvider.openai
-              : PROVIDER_MODELS.openai,
-          claude:
-            Array.isArray(vaultData?.availableModelsByProvider?.claude) && vaultData.availableModelsByProvider.claude.length > 0
-              ? vaultData.availableModelsByProvider.claude
-              : PROVIDER_MODELS.claude,
+          gemini: resolveSavedModels('gemini'),
+          openai: resolveSavedModels('openai'),
+          claude: resolveSavedModels('claude'),
         };
 
         setActiveProvider(savedProvider);
         setHasKeysByProvider(savedHasKeys);
         setKeyHintsByProvider(savedHints);
         setOpacity(savedOpacity);
+        setSavedOpacity(savedOpacity);
+        setResponseOpacity(savedResponseOpacity);
+        setSavedResponseOpacity(savedResponseOpacity);
+        setAnswerBoxWidth(savedBoxW);
+        setSavedAnswerBoxWidth(savedBoxW);
+        setAnswerBoxMaxHeight(savedBoxH);
+        setSavedAnswerBoxMaxHeight(savedBoxH);
         setResume(savedResume);
         setResumeFileName(savedResumeFile);
         setJobDescription(savedJD);
@@ -120,9 +180,9 @@ function App() {
         setResponseTone(savedTone);
         setEarTriggerModeState(savedTrigger);
         setCustomInstructions(savedCustom);
-        setAutoSnapSolve(savedAutoSnap);
         setVertexai(savedVertexai);
         setAvailableModelsByProvider(savedModelsMap);
+        setUnavailableModelsByProvider(savedUnavailableMap);
         meetingEar.setSpeedProfile(savedLatency);
 
         if (savedHasKeys[savedProvider]) {
@@ -161,15 +221,15 @@ function App() {
         if (enabled) {
           setStatus({
             text: 'T',
-            color: '#facc15',
-            bg: 'rgba(250, 204, 21, 0.18)',
+            color: '#fbbf24',
+            bg: 'rgba(245, 158, 11, 0.16)',
             title: `Click-Through Active (Clicks pass through to windows behind · ${modShortcut('T')})`,
           });
         } else {
           setStatus({
             text: 'P',
-            color: '#4ade80',
-            bg: 'rgba(34, 197, 94, 0.2)',
+            color: '#34d399',
+            bg: 'rgba(16, 185, 129, 0.16)',
             title: 'Screen Protection Active (Hidden from Meet, Teams, Zoom, Screenshots)',
           });
         }
@@ -196,44 +256,71 @@ function App() {
 
   const persistPrefs = async (overrides = {}) => {
     if (!window.ghostly) return null;
-    const payload = {
-      activeProvider: overrides.activeProvider ?? activeProvider,
-      model: overrides.model ?? selectedModel,
-      vertexai: overrides.vertexai ?? vertexai,
-      availableModelsByProvider: overrides.availableModelsByProvider ?? availableModelsByProvider,
-      opacity: overrides.opacity ?? opacity,
-      resume: overrides.resume ?? resume,
-      resumeFileName: overrides.resumeFileName ?? resumeFileName,
-      jobDescription: overrides.jobDescription ?? jobDescription,
-      interviewMode: overrides.interviewMode ?? interviewMode,
-      latencyMode: overrides.latencyMode ?? latencyMode,
-      responseLength: overrides.responseLength ?? responseLength,
-      responseTone: overrides.responseTone ?? responseTone,
-      earTriggerMode: overrides.earTriggerMode ?? earTriggerMode,
-      customInstructions: overrides.customInstructions ?? customInstructions,
-      autoSnapSolve: overrides.autoSnapSolve ?? autoSnapSolve,
-    };
-    if (overrides.providerKeys) {
-      payload.providerKeys = overrides.providerKeys;
+    const payload = {};
+    for (const [key, value] of Object.entries(overrides)) {
+      if (value !== undefined) {
+        payload[key] = value;
+      }
     }
     if (Array.isArray(overrides.clearedProviders) && overrides.clearedProviders.length > 0) {
       payload.clearedProviders = overrides.clearedProviders;
     }
+    if (typeof overrides.deepgramKey === 'string' && overrides.deepgramKey.trim()) {
+      payload.deepgramKey = overrides.deepgramKey.trim();
+    }
+    if (overrides.clearDeepgramKey) {
+      payload.clearDeepgramKey = true;
+    }
+    if (Object.keys(payload).length === 0) {
+      return null;
+    }
 
     const res = await window.ghostly.saveApiKeys(payload);
-    if (res && typeof res === 'object' && res.hasKeys) {
-      setHasKeysByProvider(res.hasKeys);
-      setKeyHintsByProvider(res.keyHints || EMPTY_KEY_HINTS);
+    if (res && typeof res === 'object') {
+      if (res.hasKeys) {
+        setHasKeysByProvider(res.hasKeys);
+        setKeyHintsByProvider(res.keyHints || EMPTY_KEY_HINTS);
+      }
+      if (typeof res.hasDeepgramKey === 'boolean') {
+        setHasDeepgramKey(res.hasDeepgramKey);
+        setDeepgramKeyHint(res.deepgramKeyHint || '');
+      }
     }
     return res;
+  };
+
+  const handleSaveDeepgramKey = async (rawKey) => {
+    const clean = String(rawKey || '').trim();
+    if (!clean) return { ok: false, error: 'Enter a Deepgram API key first.' };
+    const res = await persistPrefs({ deepgramKey: clean });
+    return res || { ok: true };
+  };
+
+  const handleClearDeepgramKey = async () => {
+    const res = await persistPrefs({ clearDeepgramKey: true });
+    return res || { ok: true };
   };
 
   const handleClearProviderKey = async (targetProvider) => {
     if (window.ghostly?.clearApiKey) {
       const res = await window.ghostly.clearApiKey(targetProvider);
       if (res?.ok && res.hasKeys) {
+        const nextModelsMap = {
+          ...availableModelsByProvider,
+          [targetProvider]: PROVIDER_MODELS[targetProvider],
+        };
+        const nextUnavailableMap = {
+          ...unavailableModelsByProvider,
+          [targetProvider]: [],
+        };
         setHasKeysByProvider(res.hasKeys);
         setKeyHintsByProvider(res.keyHints || EMPTY_KEY_HINTS);
+        setAvailableModelsByProvider(nextModelsMap);
+        setUnavailableModelsByProvider(nextUnavailableMap);
+        await persistPrefs({
+          availableModelsByProvider: nextModelsMap,
+          unavailableModelsByProvider: nextUnavailableMap,
+        });
         if (targetProvider === activeProvider && !res.hasKeys[activeProvider]) {
           initAI({ provider: activeProvider, hasKey: false });
           setIsReady(false);
@@ -247,6 +334,30 @@ function App() {
   const handleOpacityLiveChange = (newOpacity) => {
     setOpacity(newOpacity);
   };
+
+  const handleResponseOpacityLiveChange = (newResponseOpacity) => {
+    setResponseOpacity(newResponseOpacity);
+  };
+
+  const handleAnswerBoxDimensionsLiveChange = ({ widthPct, maxHeightPx } = {}) => {
+    if (typeof widthPct === 'number') setAnswerBoxWidth(clampAnswerBoxWidth(widthPct));
+    if (typeof maxHeightPx === 'number') setAnswerBoxMaxHeight(clampAnswerBoxMaxHeight(maxHeightPx));
+  };
+
+  const handleAnswerBoxDimensionsCommit = useCallback(async ({ widthPct, maxHeightPx, persist = true } = {}) => {
+    const nextW = typeof widthPct === 'number' ? clampAnswerBoxWidth(widthPct) : answerBoxWidth;
+    const nextH = typeof maxHeightPx === 'number' ? clampAnswerBoxMaxHeight(maxHeightPx) : answerBoxMaxHeight;
+    setAnswerBoxWidth(nextW);
+    setAnswerBoxMaxHeight(nextH);
+    if (persist) {
+      setSavedAnswerBoxWidth(nextW);
+      setSavedAnswerBoxMaxHeight(nextH);
+      await persistPrefs({
+        answerBoxWidth: nextW,
+        answerBoxMaxHeight: nextH,
+      });
+    }
+  }, [answerBoxWidth, answerBoxMaxHeight]);
 
   const handleModeChange = async (newMode) => {
     setInterviewModeState(newMode);
@@ -266,10 +377,6 @@ function App() {
     await persistPrefs({ earTriggerMode: newTriggerMode });
   };
 
-  const handleAutoSnapChange = async (enabled) => {
-    setAutoSnapSolve(enabled);
-    await persistPrefs({ autoSnapSolve: enabled });
-  };
 
   const handleToggleGazeMode = useCallback(async () => {
     if (window.ghostly?.toggleGazeMode) {
@@ -310,100 +417,235 @@ function App() {
     }
   };
 
-  const handleSaveSettings = async (payload) => {
-    const chosenProvider = payload?.provider || activeProvider;
-    const chosenModel = payload?.model || selectedModel;
-    const chosenVertexai = payload?.vertexai !== undefined ? Boolean(payload.vertexai) : vertexai;
-    const updatedModelsMap = {
-      ...availableModelsByProvider,
-      ...(payload?.availableModelsByProvider || {}),
-    };
-    if (Array.isArray(payload?.availableModels) && payload.availableModels.length > 0) {
-      updatedModelsMap[chosenProvider] = payload.availableModels;
+  const handleBackToChat = useCallback(() => {
+    setOpacity(savedOpacity);
+    setResponseOpacity(savedResponseOpacity);
+    setAnswerBoxWidth(savedAnswerBoxWidth);
+    setAnswerBoxMaxHeight(savedAnswerBoxMaxHeight);
+    setView('chat');
+  }, [savedOpacity, savedResponseOpacity, savedAnswerBoxWidth, savedAnswerBoxMaxHeight]);
+
+  const handleSaveSection = async (sectionId, payload = {}) => {
+    if (sectionId === 'pdf') {
+      const nextResume = typeof payload?.resume === 'string' ? payload.resume : '';
+      const nextResumeFileName = typeof payload?.resumeFileName === 'string' ? payload.resumeFileName : '';
+      setResume(nextResume);
+      setResumeFileName(nextResumeFileName);
+      await setUserContext({ resume: nextResume });
+      const persistRes = await persistPrefs({
+        resume: nextResume,
+        resumeFileName: nextResumeFileName,
+      });
+      return { ok: persistRes ? persistRes.ok !== false : true };
     }
 
-    const chosenOpacity = payload?.opacity ?? opacity;
-    const newResume = payload?.resume ?? resume;
-    const newResumeFileName = payload?.resumeFileName ?? resumeFileName;
-    const newJD = payload?.jobDescription ?? jobDescription;
-    const chosenMode = payload?.interviewMode || interviewMode;
-    const chosenLatency = payload?.latencyMode || latencyMode;
-    const chosenLength = payload?.responseLength || responseLength;
-    const chosenTone = payload?.responseTone || responseTone;
-    const chosenCustom = payload?.customInstructions ?? customInstructions;
-
-    setActiveProvider(chosenProvider);
-    setSelectedModel(chosenModel);
-    setVertexai(chosenVertexai);
-    setAvailableModelsByProvider(updatedModelsMap);
-    setOpacity(chosenOpacity);
-    setResume(newResume);
-    setResumeFileName(newResumeFileName);
-    setJobDescription(newJD);
-    setInterviewModeState(chosenMode);
-    setLatencyModeState(chosenLatency);
-    setResponseLength(chosenLength);
-    setResponseTone(chosenTone);
-    setCustomInstructions(chosenCustom);
-
-    await meetingEar.setSpeedProfile(chosenLatency);
-
-    const newKeysForMain = { ...(payload?.newProviderKeys || {}) };
-    if (payload?.newApiKey) {
-      newKeysForMain[chosenProvider] = payload.newApiKey;
+    if (sectionId === 'role') {
+      const nextResume = typeof payload?.resume === 'string' ? payload.resume : '';
+      const nextResumeFileName = typeof payload?.resumeFileName === 'string' ? payload.resumeFileName : '';
+      const nextJD = typeof payload?.jobDescription === 'string' ? payload.jobDescription : '';
+      setResume(nextResume);
+      setResumeFileName(nextResumeFileName);
+      setJobDescription(nextJD);
+      await setUserContext({ resume: nextResume, jobDescription: nextJD });
+      const persistRes = await persistPrefs({
+        resume: nextResume,
+        resumeFileName: nextResumeFileName,
+        jobDescription: nextJD,
+      });
+      return { ok: persistRes ? persistRes.ok !== false : true };
     }
 
-    const persistRes = await persistPrefs({
-      activeProvider: chosenProvider,
-      providerKeys: Object.keys(newKeysForMain).length > 0 ? newKeysForMain : undefined,
-      clearedProviders: payload?.clearedProviders,
-      model: chosenModel,
-      vertexai: chosenVertexai,
-      availableModelsByProvider: updatedModelsMap,
-      opacity: chosenOpacity,
-      resume: newResume,
-      resumeFileName: newResumeFileName,
-      jobDescription: newJD,
-      interviewMode: chosenMode,
-      latencyMode: chosenLatency,
-      responseLength: chosenLength,
-      responseTone: chosenTone,
-      customInstructions: chosenCustom,
-    });
+    if (sectionId === 'api') {
+      const chosenProvider = payload?.provider || activeProvider;
+      const chosenModel = payload?.model || selectedModel;
+      const chosenVertexai = payload?.vertexai !== undefined ? Boolean(payload.vertexai) : vertexai;
+      const updatedModelsMap = {
+        ...availableModelsByProvider,
+        ...(payload?.availableModelsByProvider || {}),
+      };
+      if (Array.isArray(payload?.availableModels) && payload.availableModels.length > 0) {
+        updatedModelsMap[chosenProvider] = payload.availableModels;
+      }
+      const updatedUnavailableMap = {
+        ...unavailableModelsByProvider,
+        ...(payload?.unavailableModelsByProvider || {}),
+      };
 
-    const providerReadyInVault = persistRes?.hasKeys
-      ? Boolean(persistRes.hasKeys[chosenProvider])
-      : Boolean(payload?.newApiKey || hasKeysByProvider[chosenProvider]);
+      setActiveProvider(chosenProvider);
+      setSelectedModel(chosenModel);
+      setVertexai(chosenVertexai);
+      setAvailableModelsByProvider(updatedModelsMap);
+      setUnavailableModelsByProvider(updatedUnavailableMap);
 
-    if (providerReadyInVault) {
-      initAI({
-        provider: chosenProvider,
-        hasKey: true,
-        apiKey: window.ghostly ? '' : payload?.newApiKey || '',
-        modelId: chosenModel,
-        providerKeys: window.ghostly ? undefined : newKeysForMain,
+      const newKeysForMain = { ...(payload?.newProviderKeys || {}) };
+      if (payload?.newApiKey) {
+        newKeysForMain[chosenProvider] = payload.newApiKey;
+      }
+
+      const persistRes = await persistPrefs({
+        activeProvider: chosenProvider,
+        providerKeys: Object.keys(newKeysForMain).length > 0 ? newKeysForMain : undefined,
+        clearedProviders: payload?.clearedProviders,
+        model: chosenModel,
         vertexai: chosenVertexai,
-        availableModels: updatedModelsMap[chosenProvider],
+        availableModelsByProvider: updatedModelsMap,
+        unavailableModelsByProvider: updatedUnavailableMap,
+      });
+
+      const providerReadyInVault = persistRes?.hasKeys
+        ? Boolean(persistRes.hasKeys[chosenProvider])
+        : Boolean(payload?.newApiKey || hasKeysByProvider[chosenProvider]);
+
+      if (providerReadyInVault) {
+        initAI({
+          provider: chosenProvider,
+          hasKey: true,
+          apiKey: window.ghostly ? '' : payload?.newApiKey || '',
+          modelId: chosenModel,
+          providerKeys: window.ghostly ? undefined : newKeysForMain,
+          vertexai: chosenVertexai,
+          availableModels: updatedModelsMap[chosenProvider],
+          mode: interviewMode,
+          latencyMode,
+          responseLength,
+          responseTone,
+          customInstructions,
+          resume,
+          jobDescription,
+        });
+        setIsReady(true);
+      } else {
+        setIsReady(false);
+      }
+
+      return {
+        ok: persistRes ? persistRes.ok !== false : true,
+        isReady: providerReadyInVault,
+        hasKeys: persistRes?.hasKeys,
+        keyHints: persistRes?.keyHints,
+      };
+    }
+
+    if (sectionId === 'tuning') {
+      const chosenMode = payload?.interviewMode || interviewMode;
+      const chosenLatency = payload?.latencyMode || latencyMode;
+      const chosenLength = payload?.responseLength || responseLength;
+      const chosenTone = payload?.responseTone || responseTone;
+      const chosenCustom = typeof payload?.customInstructions === 'string' ? payload.customInstructions : '';
+
+      setInterviewModeState(chosenMode);
+      setLatencyModeState(chosenLatency);
+      setResponseLength(chosenLength);
+      setResponseTone(chosenTone);
+      setCustomInstructions(chosenCustom);
+
+      await setInterviewMode(chosenMode);
+      setLatencyMode(chosenLatency);
+      setResponseTuning({
+        length: chosenLength,
+        tone: chosenTone,
+        customInstructions: chosenCustom,
+      });
+      await meetingEar.setSpeedProfile(chosenLatency);
+
+      const persistRes = await persistPrefs({
         mode: chosenMode,
+        interviewMode: chosenMode,
         latencyMode: chosenLatency,
         responseLength: chosenLength,
         responseTone: chosenTone,
         customInstructions: chosenCustom,
-        resume: newResume,
-        jobDescription: newJD,
       });
-      setIsReady(true);
-      setView('chat');
-    } else {
-      setIsReady(false);
+      return { ok: persistRes ? persistRes.ok !== false : true };
     }
+
+    if (sectionId === 'display') {
+      const chosenOpacity = typeof payload?.opacity === 'number' ? payload.opacity : opacity;
+      const chosenResponseOpacity =
+        typeof payload?.responseOpacity === 'number' ? payload.responseOpacity : responseOpacity;
+      const chosenBoxWidth = clampAnswerBoxWidth(payload?.answerBoxWidth, answerBoxWidth);
+      const chosenBoxMaxHeight = clampAnswerBoxMaxHeight(payload?.answerBoxMaxHeight, answerBoxMaxHeight);
+      setOpacity(chosenOpacity);
+      setSavedOpacity(chosenOpacity);
+      setResponseOpacity(chosenResponseOpacity);
+      setSavedResponseOpacity(chosenResponseOpacity);
+      setAnswerBoxWidth(chosenBoxWidth);
+      setSavedAnswerBoxWidth(chosenBoxWidth);
+      setAnswerBoxMaxHeight(chosenBoxMaxHeight);
+      setSavedAnswerBoxMaxHeight(chosenBoxMaxHeight);
+      const persistRes = await persistPrefs({
+        opacity: chosenOpacity,
+        responseOpacity: chosenResponseOpacity,
+        answerBoxWidth: chosenBoxWidth,
+        answerBoxMaxHeight: chosenBoxMaxHeight,
+      });
+      return { ok: persistRes ? persistRes.ok !== false : true };
+    }
+
+    return { ok: false, error: 'Unknown settings section' };
   };
+
+  const handleToggleSuggestPanel = useCallback(() => {
+    if (!isSuggestOpen) {
+      userDismissedSuggestRef.current = false;
+      setIsSuggestMinimized(false);
+      setIsSuggestOpen(true);
+      return;
+    }
+    if (isSuggestMinimized) {
+      setIsSuggestMinimized(false);
+      return;
+    }
+    userDismissedSuggestRef.current = true;
+    setIsSuggestOpen(false);
+  }, [isSuggestOpen, isSuggestMinimized]);
+
+  const handleAutoOpenSuggestPanel = useCallback(() => {
+    if (!userDismissedSuggestRef.current) {
+      setIsSuggestOpen(true);
+    }
+  }, []);
+
+  const handleToggleSuggestMinimize = useCallback(() => {
+    setIsSuggestMinimized((prev) => !prev);
+  }, []);
+
+  const handleCloseSuggestPanel = useCallback(() => {
+    userDismissedSuggestRef.current = true;
+    setIsSuggestOpen(false);
+  }, []);
 
   const modelInfo = getActiveModelInfo();
   const bgAlpha = (opacity / 100).toFixed(2);
   const blurPx = Math.max(2, Math.round((opacity / 100) * 16));
+  const outerRatio = Math.max(0.15, Math.min(1, opacity / 100));
+  const respRatio = Math.max(0.15, Math.min(1, responseOpacity / 100));
+  const workspaceThemeVars = {
+    '--hud-bg-alpha': bgAlpha,
+    '--hud-blur': `${blurPx}px`,
+    '--hud-border-alpha': Math.max(0.08, outerRatio * 0.18).toFixed(2),
+    '--hud-shadow-alpha': Math.max(0.1, outerRatio * 0.62).toFixed(2),
+    '--response-bg-alpha': (responseOpacity / 100).toFixed(2),
+    '--response-blur': `${Math.max(2, Math.round(respRatio * 14))}px`,
+    '--response-border-alpha': Math.max(0.08, respRatio * 0.2).toFixed(2),
+    '--response-code-alpha': Math.max(0.18, Math.min(0.92, respRatio * 0.96)).toFixed(2),
+    '--response-inline-code-alpha': Math.max(0.14, Math.min(0.5, respRatio * 0.54)).toFixed(2),
+    '--response-shadow-alpha': Math.max(0.08, respRatio * 0.36).toFixed(2),
+    ...computeAnswerBoxStyleVars({
+      widthPct: answerBoxWidth,
+      maxHeightPx: answerBoxMaxHeight,
+    }),
+  };
   const hasResumeContext = !!(resume.trim() || jobDescription.trim());
   const activeGazeUI = isGazeMode && view === 'chat';
+  const showLeftDock = isSuggestOpen && view === 'chat' && !activeGazeUI && !isLogoMode;
+  const targetSideWidth = !showLeftDock ? 0 : isSuggestMinimized ? 46 : 272;
+
+  useEffect(() => {
+    if (window.ghostly?.setSidePanelWidth) {
+      window.ghostly.setSidePanelWidth(targetSideWidth).catch(() => {});
+    }
+  }, [targetSideWidth]);
 
   // ─── COMPACT FLOATING LOGO VIEW ─────────────────────────────────
   if (isLogoMode) {
@@ -416,7 +658,7 @@ function App() {
         <div
           className="logo-bubble"
           style={{
-            backgroundColor: `rgba(18, 18, 22, ${Math.max(0.65, Number(bgAlpha))})`,
+            backgroundColor: `rgba(17, 17, 20, ${bgAlpha})`,
             backdropFilter: `blur(${blurPx}px)`,
             WebkitBackdropFilter: `blur(${blurPx}px)`,
           }}
@@ -432,16 +674,34 @@ function App() {
   // ─── FULL HUD OR CAMERA-GAZE TELEPROMPTER VIEW ──────────────────
   return (
     <div
-      className={`hud ${activeGazeUI ? 'hud-gaze' : ''}`}
-      style={{
-        backgroundColor: `rgba(18, 18, 22, ${bgAlpha})`,
-        backdropFilter: `blur(${blurPx}px)`,
-        WebkitBackdropFilter: `blur(${blurPx}px)`,
-        borderColor: activeGazeUI
-          ? 'rgba(129, 140, 248, 0.35)'
-          : `rgba(255, 255, 255, ${Math.max(0.04, (opacity / 100) * 0.14)})`,
-      }}
+      className={`hud-workspace ${showLeftDock ? 'hud-workspace-split' : ''}`}
+      style={workspaceThemeVars}
     >
+      {showLeftDock && (
+        <FollowUpSidebar
+          state={followUpState}
+          bgAlpha={bgAlpha}
+          blurPx={blurPx}
+          isMainLoading={isMainLoading}
+          isMinimized={isSuggestMinimized}
+          onToggleMinimize={handleToggleSuggestMinimize}
+          onSelectQuestion={(q) => chatFollowUpActionsRef.current?.askSuggestedQuestion?.(q)}
+          onPrefetchQuestion={(q) => chatFollowUpActionsRef.current?.prefetchSuggestedQuestion?.(q)}
+          onRefresh={() => chatFollowUpActionsRef.current?.refreshSuggestions?.()}
+          onClose={handleCloseSuggestPanel}
+        />
+      )}
+      <div
+        className={`hud ${activeGazeUI ? 'hud-gaze' : ''}`}
+        style={{
+          backgroundColor: `rgba(17, 17, 20, ${bgAlpha})`,
+          backdropFilter: `blur(${blurPx}px)`,
+          WebkitBackdropFilter: `blur(${blurPx}px)`,
+          borderColor: activeGazeUI
+            ? 'rgba(192, 132, 252, 0.48)'
+            : `rgba(255, 255, 255, ${Math.max(0.08, (opacity / 100) * 0.18)})`,
+        }}
+      >
       {/* ─── Clean Minimal Title Bar ───────────────────────────────── */}
       <div className={`header ${activeGazeUI ? 'header-gaze' : ''}`}>
         <div className="header-left">
@@ -491,7 +751,7 @@ function App() {
 
           <button
             className={`icon-btn ${view === 'settings' ? 'active-icon-btn' : ''}`}
-            onClick={() => (view === 'settings' ? setView('chat') : handleOpenSettings())}
+            onClick={() => (view === 'settings' ? handleBackToChat() : handleOpenSettings())}
             data-tip={view === 'settings' ? 'Back to Chat' : `Settings (${modelInfo.shortName})`}
           >
             ⚙
@@ -510,13 +770,22 @@ function App() {
       {/* ─── Main Content ──────────────────────────────────────────── */}
       {view === 'settings' ? (
         <SettingsView
+          isReady={isReady}
           currentProvider={activeProvider}
           savedHasKeys={hasKeysByProvider}
           savedKeyHints={keyHintsByProvider}
+          savedHasDeepgramKey={hasDeepgramKey}
+          savedDeepgramKeyHint={deepgramKeyHint}
+          onSaveDeepgramKey={handleSaveDeepgramKey}
+          onClearDeepgramKey={handleClearDeepgramKey}
           currentModel={selectedModel}
           currentVertexai={vertexai}
           savedModelsByProvider={availableModelsByProvider}
-          currentOpacity={opacity}
+          savedUnavailableByProvider={unavailableModelsByProvider}
+          currentOpacity={savedOpacity}
+          currentResponseOpacity={savedResponseOpacity}
+          currentAnswerBoxWidth={savedAnswerBoxWidth}
+          currentAnswerBoxMaxHeight={savedAnswerBoxMaxHeight}
           currentResume={resume}
           currentResumeFileName={resumeFileName}
           currentJobDescription={jobDescription}
@@ -526,8 +795,11 @@ function App() {
           currentResponseTone={responseTone}
           currentCustomInstructions={customInstructions}
           onOpacityChange={handleOpacityLiveChange}
+          onResponseOpacityChange={handleResponseOpacityLiveChange}
+          onAnswerBoxDimensionsChange={handleAnswerBoxDimensionsLiveChange}
           onClearProviderKey={handleClearProviderKey}
-          onSave={handleSaveSettings}
+          onSaveSection={handleSaveSection}
+          onBackToChat={handleBackToChat}
         />
       ) : (
         <ChatView
@@ -538,15 +810,25 @@ function App() {
           onLatencyModeChange={handleLatencyModeChange}
           earTriggerMode={earTriggerMode}
           onEarTriggerModeChange={handleEarTriggerModeChange}
-          autoSnapSolve={autoSnapSolve}
-          onAutoSnapChange={handleAutoSnapChange}
           hasResumeContext={hasResumeContext}
           onOpenSettings={handleOpenSettings}
+          answerBoxWidth={answerBoxWidth}
+          answerBoxMaxHeight={answerBoxMaxHeight}
+          onChangeAnswerBoxDimensions={handleAnswerBoxDimensionsCommit}
           isGazeMode={isGazeMode}
           onToggleGazeMode={handleToggleGazeMode}
+          isSuggestOpen={isSuggestOpen}
+          isSuggestMinimized={isSuggestMinimized}
+          followUpCount={followUpState.suggestions.length}
+          onToggleSuggestPanel={handleToggleSuggestPanel}
+          onAutoOpenSuggestPanel={handleAutoOpenSuggestPanel}
+          onFollowUpStateChange={setFollowUpState}
+          onMainLoadingChange={setIsMainLoading}
+          followUpActionsRef={chatFollowUpActionsRef}
         />
       )}
 
+      </div>
       <StealthTooltip />
     </div>
   );

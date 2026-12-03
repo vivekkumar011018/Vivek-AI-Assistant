@@ -1,7 +1,8 @@
-import { useState } from 'react';
+import { memo, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { copyTextSafely } from '../utils/clipboard';
+import { matchRenderedBlockToCheckpoint } from '../utils/spokenProgress';
 
 function sanitizeHref(rawHref) {
   if (typeof rawHref !== 'string') return null;
@@ -14,6 +15,16 @@ function sanitizeHref(rawHref) {
   } catch {
     return null;
   }
+}
+
+function extractPlainText(node) {
+  if (node === null || node === undefined || typeof node === 'boolean') return '';
+  if (typeof node === 'string' || typeof node === 'number') return String(node);
+  if (Array.isArray(node)) return node.map(extractPlainText).join('');
+  if (typeof node === 'object' && node.props && node.props.children !== undefined) {
+    return extractPlainText(node.props.children);
+  }
+  return '';
 }
 
 function CodeBlock({ children, className }) {
@@ -50,12 +61,42 @@ function CodeBlock({ children, className }) {
   );
 }
 
-export default function MarkdownMessage({ content }) {
+function MarkdownMessage({ content, spokenProgress = null, rescueTargetId = null }) {
+  const checkpoints = spokenProgress?.checkpoints;
+  const hasTracking = Array.isArray(checkpoints) && checkpoints.length > 0 && spokenProgress.coveredCount > 0 || Boolean(rescueTargetId) || Boolean(spokenProgress?.hasSpoken);
+
+  const getSpokenBlockClass = (children) => {
+    if (!hasTracking || !checkpoints) return '';
+    const plain = extractPlainText(children);
+    const matched = matchRenderedBlockToCheckpoint(plain, checkpoints);
+    if (!matched) return '';
+    if (matched.status === 'covered') return 'spoken-item-covered';
+    if (rescueTargetId && matched.id === rescueTargetId) return 'spoken-item-rescue';
+    if (matched.status === 'partial') return 'spoken-item-active';
+    return '';
+  };
+
   return (
     <div className="markdown-body">
       <ReactMarkdown
         remarkPlugins={[remarkGfm]}
         components={{
+          li({ children, ...props }) {
+            const cls = getSpokenBlockClass(children);
+            return (
+              <li className={cls || undefined} {...props}>
+                {children}
+              </li>
+            );
+          },
+          p({ children, ...props }) {
+            const cls = getSpokenBlockClass(children);
+            return (
+              <p className={cls || undefined} {...props}>
+                {children}
+              </p>
+            );
+          },
           code({ inline, className, children, ...props }) {
             const hasNewlines = String(children).includes('\n');
             if (!inline && (className || hasNewlines)) {
@@ -98,3 +139,5 @@ export default function MarkdownMessage({ content }) {
     </div>
   );
 }
+
+export default memo(MarkdownMessage);

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { EAR_TRIGGER_MODES } from '../ai';
 import LiveTranscriptPanel from './LiveTranscriptPanel';
+import AudioWaveform from './AudioWaveform';
 import { isWindowsPlatform, modShortcut } from '../utils/platform';
 
 const PINNED_APPS = [
@@ -21,7 +22,6 @@ export default function MeetingEarBanner({
   targetApp,
   runningApps,
   latencyMode,
-  waveBars,
   transcriptEntries = [],
   partialCaption = null,
   isLoading = false,
@@ -75,12 +75,12 @@ export default function MeetingEarBanner({
       <div className="live-ear-header">
         <div className="live-ear-status">
           <span className={`live-ear-pulse ${earStatus === 'speaking' ? 'pulse-active' : ''}`} />
-          <div className="ear-waveform ear-waveform-compact">{waveBars}</div>
+          <AudioWaveform earStatus={earStatus} />
           <span className="live-ear-badge">
             {earStatus === 'generating'
               ? 'Answering...'
               : earStatus === 'speaking'
-              ? `Hearing (${latencyMode === 'instant' ? '2.2s' : latencyMode === 'balanced' ? '2.5s' : '3.0s'} hold)`
+              ? `Hearing (${latencyMode === 'instant' ? '0.8s' : latencyMode === 'balanced' ? '1.4s' : '2.2s'} hold)`
               : 'Listening'}
           </span>
         </div>

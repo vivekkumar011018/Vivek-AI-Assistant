@@ -31,7 +31,56 @@ import {
   getActiveProvider,
   getActiveModelId,
   getActiveModelInfo,
+  sendMessage,
+  clearAnswerCache,
+  predictFollowUpQuestions,
+  clearFollowUpCache,
+  buildSystemInstruction,
+  getCompactedHistory,
 } from '../src/ai.js';
+import {
+  extractRetryQuestionText,
+  getRetryCapability,
+  buildRetryMessagesPlan,
+} from '../src/utils/chatRetry.js';
+import {
+  resolveQueuedSnapSubmission,
+  resolveSmartTriggerPlan,
+  getCaptureStageHint,
+} from '../src/utils/screenStitcher.js';
+import {
+  EAR_SOURCE_MODES,
+  getEarSourceMeta,
+  getNextEarSourceMode,
+} from '../src/utils/earControls.js';
+import {
+  classifyUtteranceIntent,
+  isTrivialFillerOnly,
+  isNoiseHallucination,
+  computeQuestionSimilarity,
+  isDuplicateQuestion,
+} from '../src/utils/smartHearing.js';
+import {
+  extractAnswerCheckpoints,
+  evaluateSpokenProgress,
+  buildRescueCue,
+  matchRenderedBlockToCheckpoint,
+} from '../src/utils/spokenProgress.js';
+import { formatResponseSeconds } from '../src/utils/timeFormat.js';
+import {
+  buildSectionSavePayload,
+  getSectionDirtyState,
+} from '../src/utils/settingsSections.js';
+import {
+  computeAnswerBoxStyleVars,
+  stepAnswerBoxDimensions,
+} from '../src/utils/answerBoxLayout.js';
+import {
+  buildFollowUpPrompt,
+  parseSuggestedQuestions,
+  extractCoreQuestionText,
+  isGenericScreenPrompt,
+} from '../src/utils/followUpQuestions.js';
 
 const require = createRequire(import.meta.url);
 const fs = require('node:fs');
@@ -311,10 +360,14 @@ describe('AI Configuration, Smart Audio Parsing & State (src/ai.js)', () => {
 
     assert.equal(res.ok, true);
     assert.equal(res.provider, 'gemini');
+    assert.equal(typeof res.checkedAt, 'number');
     assert.ok(res.availableModels.some((m) => m.id === 'gemini-2.5-flash'));
     assert.ok(res.availableModels.some((m) => m.id === 'gemini-flash-lite-latest'));
     assert.ok(res.unavailableModels.some((m) => m.id === 'gemini-2.5-pro' && /Quota.*0 available/i.test(m.error)));
+    const failedPro = res.unavailableModels.find((m) => m.id === 'gemini-2.5-pro');
+    assert.equal(failedPro?.statusCode, 429);
     assert.ok(progressEvents.length >= 2);
+    assert.ok(progressEvents.some((p) => typeof p.unavailableCount === 'number' && p.unavailableCount > 0));
 
     initGemini('AIzaTestKey123', 'gemini-2.5-flash', { availableModels: res.availableModels });
     const active = getActiveModelInfo();
@@ -424,15 +477,16 @@ describe('System Audio VAD, Rolling Partial Snapshots & WAV Framing (electron/sy
   it('configures VAD speed profiles and falls back cleanly on unknown profile', () => {
     const instant = systemAudioManager.setVadConfig({ speedProfile: 'instant' });
     assert.equal(instant.speedProfile, 'instant');
-    assert.equal(instant.shortSilenceMs, 2200);
+    assert.equal(instant.shortSilenceMs, 850);
+    assert.equal(instant.longSilenceMs, 1250);
 
     const balanced = systemAudioManager.setVadConfig({ speedProfile: 'balanced' });
     assert.equal(balanced.speedProfile, 'balanced');
-    assert.equal(balanced.shortSilenceMs, 2500);
+    assert.equal(balanced.shortSilenceMs, 1450);
 
     const deep = systemAudioManager.setVadConfig({ speedProfile: 'deep' });
     assert.equal(deep.speedProfile, 'deep');
-    assert.equal(deep.longSilenceMs, 3600);
+    assert.equal(deep.longSilenceMs, 2800);
 
     const fallback = systemAudioManager.setVadConfig({ speedProfile: 'nonexistent' });
     assert.equal(fallback.speedProfile, 'instant');
@@ -484,7 +538,7 @@ describe('System Audio VAD, Rolling Partial Snapshots & WAV Framing (electron/sy
     assert.equal((wavBuf.length - 44) % 2, 0);
   });
 
-  it('tolerates a 1000ms mid-question pause without splitting and preserves full speech in partial snapshots', () => {
+  it('tolerates a 500ms mid-question pause without splitting and preserves full speech in partial snapshots', () => {
     const utts = [];
     systemAudioManager.isRunning = true;
     systemAudioManager.onPartialAudio = () => {};
@@ -497,8 +551,8 @@ describe('System Audio VAD, Rolling Partial Snapshots & WAV Framing (electron/sy
 
     systemAudioManager.processPcmChunk(halfSecLoud);
     assert.equal(systemAudioManager.isSpeaking, true);
-    // Simulate a 1.0s mid-question pause: must NOT satisfy shortSilenceMs (2200ms)
-    const pauseMs = 1000;
+    // Simulate a 500ms mid-question pause: must NOT satisfy shortSilenceMs (850ms)
+    const pauseMs = 500;
     assert.equal(pauseMs >= systemAudioManager.shortSilenceMs, false);
 
     // Continue speaking the rest of the question
@@ -595,6 +649,158 @@ describe('Cross-Platform Resume Extractor (electron/resumeExtractor.cjs)', () =>
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+});
+
+describe('Response Time Formatting (src/utils/timeFormat.js)', () => {
+  it('formats millisecond durations in seconds cleanly', () => {
+    assert.equal(formatResponseSeconds(1060), '1.06s');
+    assert.equal(formatResponseSeconds(450), '0.45s');
+    assert.equal(formatResponseSeconds(1), '0.01s');
+    assert.equal(formatResponseSeconds(0), '0.00s');
+    assert.equal(formatResponseSeconds(-5), '');
+    assert.equal(formatResponseSeconds(undefined), '');
+    assert.equal(formatResponseSeconds(Number.NaN), '');
+  });
+});
+
+describe('Per-Section Settings Isolation (src/utils/settingsSections.js)', () => {
+  it('builds strictly scoped payloads per section without leaking other settings', () => {
+    const fullDraft = {
+      resume: 'Staff Engineer — Distributed Systems',
+      resumeFileName: 'vivek-cv.pdf',
+      jobDescription: 'Backend Architect',
+      provider: 'gemini',
+      newApiKey: 'AIzaTest123456',
+      newProviderKeys: { gemini: 'AIzaTest123456' },
+      useStoredKey: false,
+      model: 'gemini-flash-latest',
+      vertexai: false,
+      availableModels: [{ id: 'gemini-flash-latest' }],
+      availableModelsByProvider: { gemini: [{ id: 'gemini-flash-latest' }] },
+      unavailableModelsByProvider: { gemini: [] },
+      interviewMode: 'design',
+      latencyMode: 'balanced',
+      responseLength: 'concise',
+      responseTone: 'executive',
+      customInstructions: 'Keep answers sharp.',
+      opacity: 68,
+    };
+
+    const pdfPayload = buildSectionSavePayload('pdf', fullDraft);
+    assert.deepEqual(Object.keys(pdfPayload).sort(), ['resume', 'resumeFileName']);
+
+    const rolePayload = buildSectionSavePayload('role', fullDraft);
+    assert.deepEqual(Object.keys(rolePayload).sort(), ['jobDescription', 'resume', 'resumeFileName']);
+
+    const apiPayload = buildSectionSavePayload('api', fullDraft);
+    assert.equal('resume' in apiPayload, false);
+    assert.equal('opacity' in apiPayload, false);
+    assert.equal('interviewMode' in apiPayload, false);
+    assert.equal(apiPayload.provider, 'gemini');
+    assert.equal(apiPayload.model, 'gemini-flash-latest');
+
+    const tuningPayload = buildSectionSavePayload('tuning', fullDraft);
+    assert.deepEqual(Object.keys(tuningPayload).sort(), [
+      'customInstructions',
+      'interviewMode',
+      'latencyMode',
+      'responseLength',
+      'responseTone',
+    ]);
+
+    const displayPayload = buildSectionSavePayload('display', fullDraft);
+    assert.deepEqual(displayPayload, {
+      opacity: 68,
+      responseOpacity: 68,
+      answerBoxWidth: 94,
+      answerBoxMaxHeight: 0,
+    });
+
+    const splitDisplayPayload = buildSectionSavePayload('display', {
+      opacity: 45,
+      responseOpacity: 72,
+      answerBoxWidth: 70,
+      answerBoxMaxHeight: 260,
+    });
+    assert.deepEqual(splitDisplayPayload, {
+      opacity: 45,
+      responseOpacity: 72,
+      answerBoxWidth: 70,
+      answerBoxMaxHeight: 260,
+    });
+  });
+
+  it('tracks dirty state independently per section', () => {
+    const saved = {
+      resume: 'Old CV',
+      resumeFileName: 'old.pdf',
+      jobDescription: 'Senior SWE',
+      provider: 'gemini',
+      model: 'gemini-flash-lite-latest',
+      vertexai: false,
+      interviewMode: 'quick',
+      latencyMode: 'instant',
+      responseLength: 'concise',
+      responseTone: 'natural',
+      customInstructions: '',
+      opacity: 82,
+    };
+
+    const onlyResumeEdited = getSectionDirtyState({ ...saved, resume: 'New CV', resumeFileName: 'new.pdf' }, saved);
+    assert.equal(onlyResumeEdited.pdf, true);
+    assert.equal(onlyResumeEdited.role, true);
+    assert.equal(onlyResumeEdited.api, false);
+    assert.equal(onlyResumeEdited.tuning, false);
+    assert.equal(onlyResumeEdited.display, false);
+
+    const onlyOpacityEdited = getSectionDirtyState({ ...saved, opacity: 55 }, saved);
+    assert.equal(onlyOpacityEdited.pdf, false);
+    assert.equal(onlyOpacityEdited.api, false);
+    assert.equal(onlyOpacityEdited.display, true);
+
+    const onlyResponseOpacityEdited = getSectionDirtyState({ ...saved, responseOpacity: 35 }, saved);
+    assert.equal(onlyResponseOpacityEdited.pdf, false);
+    assert.equal(onlyResponseOpacityEdited.api, false);
+    assert.equal(onlyResponseOpacityEdited.tuning, false);
+    assert.equal(onlyResponseOpacityEdited.display, true);
+
+    const onlyBoxWidthEdited = getSectionDirtyState({ ...saved, answerBoxWidth: 74 }, saved);
+    assert.equal(onlyBoxWidthEdited.display, true);
+    assert.equal(onlyBoxWidthEdited.tuning, false);
+
+    const onlyBoxHeightEdited = getSectionDirtyState({ ...saved, answerBoxMaxHeight: 240 }, saved);
+    assert.equal(onlyBoxHeightEdited.display, true);
+  });
+
+  it('scales typography, spacing, and wrapping proportionally when answer box dimensions change', () => {
+    const compactVars = computeAnswerBoxStyleVars({ widthPct: 58, maxHeightPx: 180 });
+    const wideVars = computeAnswerBoxStyleVars({ widthPct: 100, maxHeightPx: 0 });
+
+    assert.equal(compactVars['--answer-box-width'], '58%');
+    assert.equal(compactVars['--answer-box-max-height'], '180px');
+    assert.equal(compactVars['--answer-code-wrap'], 'pre-wrap');
+
+    assert.equal(wideVars['--answer-box-width'], '100%');
+    assert.equal(wideVars['--answer-box-max-height'], 'none');
+    assert.equal(wideVars['--answer-code-wrap'], 'pre');
+
+    assert.ok(
+      parseFloat(compactVars['--answer-font-size']) < parseFloat(wideVars['--answer-font-size']),
+      'Expected compact box to scale font size down relative to wide box'
+    );
+    assert.ok(
+      parseFloat(compactVars['--answer-line-height']) < parseFloat(wideVars['--answer-line-height']),
+      'Expected compact box to tighten line height relative to wide box'
+    );
+
+    const steppedDown = stepAnswerBoxDimensions({ widthPct: 94, maxHeightPx: 0 }, -1);
+    assert.equal(steppedDown.widthPct, 86);
+    assert.equal(steppedDown.maxHeightPx, 280);
+
+    const steppedUp = stepAnswerBoxDimensions({ widthPct: 94, maxHeightPx: 520 }, 1);
+    assert.equal(steppedUp.widthPct, 100);
+    assert.equal(steppedUp.maxHeightPx, 0);
   });
 });
 
@@ -716,13 +922,17 @@ describe('Security Hardening, Zero-Key Vault & Main AI Proxy', () => {
       openai: 'sk-proj-mainOnlyOpenAISecret7766',
     };
     const seenHeaders = [];
+    const proxyProgress = [];
 
     const claudeListFetch = async (_url, opts) => {
       seenHeaders.push(opts.headers);
       return {
         ok: true,
         json: async () => ({
-          data: [{ id: 'claude-sonnet-4-5-20250929', display_name: 'Claude Sonnet 4.5' }],
+          data: [
+            { id: 'claude-sonnet-4-5-20250929', display_name: 'Claude Sonnet 4.5' },
+            { id: 'claude-3-5-haiku-latest', display_name: 'Claude 3.5 Haiku' },
+          ],
         }),
       };
     };
@@ -733,11 +943,24 @@ describe('Security Hardening, Zero-Key Vault & Main AI Proxy', () => {
       {
         getStoredKey: (p) => vault[p] || '',
         fetchImpl: claudeListFetch,
-        generateFn: async () => 'ok',
+        onProgress: (p) => proxyProgress.push(p),
+        generateFn: async (modelId) => {
+          if (modelId === 'claude-3-5-haiku-latest') {
+            const err = new Error('model_not_found');
+            err.status = 404;
+            throw err;
+          }
+          return 'ok';
+        },
       }
     );
     assert.equal(discRes.ok, true);
     assert.equal(discRes.provider, 'claude');
+    assert.equal(typeof discRes.checkedAt, 'number');
+    assert.deepEqual(discRes.availableModels.map((m) => m.id), ['claude-sonnet-4-5-20250929']);
+    assert.equal(discRes.unavailableModels[0]?.id, 'claude-3-5-haiku-latest');
+    assert.equal(discRes.unavailableModels[0]?.statusCode, 404);
+    assert.ok(proxyProgress.some((p) => p.availableCount === 1 && p.unavailableCount === 1));
     assert.equal(seenHeaders[0]['x-api-key'], 'sk-ant-mainOnlyClaudeSecret9988');
     assert.equal(seenHeaders[0]['anthropic-dangerous-direct-browser-access'], undefined);
 
@@ -806,5 +1029,971 @@ describe('Security Hardening, Zero-Key Vault & Main AI Proxy', () => {
     );
     assert.equal(sttRes.isSilence, false);
     assert.equal(sttRes.text, 'What is consistent hashing?');
+  });
+});
+
+describe('Question-Level Retry Helpers (src/utils/chatRetry.js)', () => {
+  it('extracts clean question text from typed and live-audio user messages', () => {
+    assert.equal(
+      extractRetryQuestionText({ role: 'user', text: '  Explain Raft leader election  ' }),
+      'Explain Raft leader election'
+    );
+    assert.equal(
+      extractRetryQuestionText({ role: 'user', text: '🔊 [Meeting] "How do you shard PostgreSQL?"', isAudio: true }),
+      'How do you shard PostgreSQL?'
+    );
+    assert.equal(
+      extractRetryQuestionText({ role: 'user', text: '🎙️ “Describe a race condition you fixed.”', isAudio: true }),
+      'Describe a race condition you fixed.'
+    );
+    assert.equal(
+      extractRetryQuestionText({ role: 'user', text: '🔊 [Meeting] Hearing question...', isAudio: true }),
+      ''
+    );
+  });
+
+  it('determines retry capabilities across text, screenshot, restored, and audio turns', () => {
+    assert.deepEqual(
+      getRetryCapability({ role: 'user', text: 'What is ACID?' }),
+      { allowed: true, mode: 'text', reason: '' }
+    );
+    assert.deepEqual(
+      getRetryCapability({ role: 'user', text: 'Analyze & solve what is shown on my screen.', screenshot: 'data:image/png;base64,AAA' }),
+      { allowed: true, mode: 'screenshot', reason: '' }
+    );
+    assert.deepEqual(
+      getRetryCapability({ role: 'user', text: '🔊 "What is CAP theorem?"', isAudio: true }),
+      { allowed: true, mode: 'transcript', reason: '' }
+    );
+    assert.deepEqual(
+      getRetryCapability({ role: 'user', text: '🔊 [Meeting] Hearing question...', isAudio: true }, true),
+      { allowed: true, mode: 'audio-raw', reason: '' }
+    );
+    assert.equal(
+      getRetryCapability({ role: 'user', text: '🔊 [Meeting] Hearing question...', isAudio: true }, false).allowed,
+      false
+    );
+    assert.equal(
+      getRetryCapability({
+        role: 'user',
+        text: 'Analyze & solve what is shown on my screen.',
+        hadScreenshot: true,
+        screenshotCount: 1,
+      }).allowed,
+      false
+    );
+  });
+
+  it('replaces existing assistant message or inserts placeholder in-place without disrupting later turns', () => {
+    const messages = [
+      { id: 'u1', role: 'user', text: 'First question' },
+      { id: 'a1', role: 'assistant', text: 'Old broken answer', isError: true, ttftMs: 420 },
+      { id: 'u2', role: 'user', text: 'Second question' },
+    ];
+
+    const planExisting = buildRetryMessagesPlan(messages, { id: 'u1' }, { id: 'ast-new', model: 'Gemini 2.5 Flash' });
+    assert.equal(planExisting.userIdx, 0);
+    assert.equal(planExisting.targetAssistantId, 'a1');
+    assert.equal(planExisting.seedHistory.length, 0);
+    assert.equal(planExisting.nextMessages.length, 3);
+    assert.equal(planExisting.nextMessages[1].text, '');
+    assert.equal(planExisting.nextMessages[1].isError, false);
+    assert.equal(planExisting.nextMessages[1].ttftMs, undefined);
+    assert.equal(planExisting.nextMessages[2].id, 'u2');
+
+    const planMissing = buildRetryMessagesPlan(messages, 2, { id: 'ast-inserted', model: 'GPT-4o mini' });
+    assert.equal(planMissing.userIdx, 2);
+    assert.equal(planMissing.targetAssistantId, 'ast-inserted');
+    assert.equal(planMissing.seedHistory.length, 2);
+    assert.equal(planMissing.nextMessages.length, 4);
+    assert.equal(planMissing.nextMessages[3].id, 'ast-inserted');
+    assert.equal(planMissing.nextMessages[3].role, 'assistant');
+  });
+});
+
+describe('Low-Latency Streaming, Thinking Budget & Answer Cache', () => {
+  it('streams Gemini SSE directly with thinkingBudget: 0 on -latest models and filters thought parts', async () => {
+    const encoder = new TextEncoder();
+    const geminiSse = [
+      'data: {"candidates":[{"content":{"parts":[{"text":"Internal reasoning","thought":true}]}}]}\n\n',
+      'data: {"candidates":[{"content":{"parts":[{"text":"Direct "}]}}]}\n\n',
+      'data: {"candidates":[{"content":{"parts":[{"text":"Answer!"}]}}]}\n\n',
+    ].join('');
+
+    let capturedUrl = '';
+    let capturedHeaders = null;
+    let capturedBody = null;
+    const chunks = [];
+
+    const fullText = await streamAIRequestProxy(
+      {
+        provider: 'gemini',
+        modelId: 'gemini-flash-latest',
+        systemInstruction: 'Be concise.',
+        parts: [{ text: 'What is a B-Tree?' }],
+        thinkingBudget: 0,
+      },
+      {
+        getStoredKey: () => 'AIzaDirectSseTestKey12345',
+        onChunk: (c) => chunks.push(c),
+        fetchImpl: async (url, opts) => {
+          capturedUrl = url;
+          capturedHeaders = opts.headers;
+          capturedBody = JSON.parse(opts.body);
+          return {
+            ok: true,
+            body: new ReadableStream({
+              start(controller) {
+                controller.enqueue(encoder.encode(geminiSse));
+                controller.close();
+              },
+            }),
+          };
+        },
+      }
+    );
+
+    assert.match(capturedUrl, /models\/gemini-flash-latest:streamGenerateContent\?alt=sse$/);
+    assert.equal(capturedHeaders['x-goog-api-key'], 'AIzaDirectSseTestKey12345');
+    assert.deepEqual(capturedBody.generationConfig.thinkingConfig, { thinkingBudget: 0 });
+    assert.equal(fullText, 'Direct Answer!');
+    assert.deepEqual(chunks, ['Direct ', 'Answer!']);
+  });
+
+  it('adds Claude ephemeral prompt caching for long system prompts and reasoning_effort for OpenAI o4-mini', async () => {
+    const encoder = new TextEncoder();
+    let claudeBody = null;
+    await streamAIRequestProxy(
+      {
+        provider: 'claude',
+        modelId: 'claude-haiku-4-5-20251001',
+        systemInstruction: 'R'.repeat(1200),
+        parts: [{ text: 'Ping' }],
+      },
+      {
+        getStoredKey: () => 'sk-ant-CacheTestKey123',
+        fetchImpl: async (_url, opts) => {
+          claudeBody = JSON.parse(opts.body);
+          return {
+            ok: true,
+            body: new ReadableStream({
+              start(controller) {
+                controller.enqueue(
+                  encoder.encode('data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"Cached OK"}}\n\n')
+                );
+                controller.close();
+              },
+            }),
+          };
+        },
+      }
+    );
+    assert.equal(Array.isArray(claudeBody.system), true);
+    assert.deepEqual(claudeBody.system[0].cache_control, { type: 'ephemeral' });
+
+    let oaiBody = null;
+    await streamAIRequestProxy(
+      {
+        provider: 'openai',
+        modelId: 'o4-mini',
+        systemInstruction: 'Fast',
+        parts: [{ text: 'Ping' }],
+        reasoningEffort: 'low',
+      },
+      {
+        getStoredKey: () => 'sk-proj-ReasoningTestKey123',
+        fetchImpl: async (_url, opts) => {
+          oaiBody = JSON.parse(opts.body);
+          return {
+            ok: true,
+            body: new ReadableStream({
+              start(controller) {
+                controller.enqueue(
+                  encoder.encode('data: {"choices":[{"delta":{"content":"Fast OK"}}]}\n\n')
+                );
+                controller.close();
+              },
+            }),
+          };
+        },
+      }
+    );
+    assert.equal(oaiBody.reasoning_effort, 'low');
+  });
+
+  it('serves repeated standalone questions instantly from cache and bypasses cache when skipCache is true', async () => {
+    clearAnswerCache();
+    let fetchCount = 0;
+    const origFetch = globalThis.fetch;
+    const encoder = new TextEncoder();
+    globalThis.fetch = async (_url, opts) => {
+      if (opts?.method === 'HEAD') {
+        return { ok: true };
+      }
+      fetchCount++;
+      const label = `Answer #${fetchCount}`;
+      return {
+        ok: true,
+        body: new ReadableStream({
+          start(controller) {
+            controller.enqueue(
+              encoder.encode(`data: {"choices":[{"delta":{"content":"${label}"}}]}\n\n`)
+            );
+            controller.close();
+          },
+        }),
+      };
+    };
+
+    try {
+      initAI({
+        provider: 'openai',
+        apiKey: 'sk-proj-CacheUnitTestKey12345',
+        modelId: 'gpt-4o-mini',
+        mode: 'quick',
+        latencyMode: 'instant',
+      });
+
+      const firstMetas = [];
+      const ans1 = await sendMessage('Explain consistent hashing', null, (m) => firstMetas.push(m));
+      assert.equal(ans1, 'Answer #1');
+      assert.equal(fetchCount, 1);
+
+      const cachedMetas = [];
+      const ans2 = await sendMessage('  explain   consistent hashing ', null, (m) => cachedMetas.push(m));
+      assert.equal(ans2, 'Answer #1');
+      assert.equal(fetchCount, 1);
+      assert.equal(cachedMetas[0]?.cached, true);
+      assert.equal(cachedMetas[0]?.ttftMs, 1);
+
+      const ans3 = await sendMessage('Explain consistent hashing', null, null, { skipCache: true });
+      assert.equal(ans3, 'Answer #2');
+      assert.equal(fetchCount, 2);
+    } finally {
+      globalThis.fetch = origFetch;
+      clearAnswerCache();
+    }
+  });
+
+  it('parses, deduplicates, and normalizes predicted next interview questions from JSON and bullet lists', () => {
+    const fencedJson = '```json\n[\n' +
+      '  {"tag": "Deep Dive", "question": "How does Liskov Substitution Principle prevent fragile inheritance hierarchies in Java?"},\n' +
+      '  {"tag": "Example", "question": "What is SOLID principle in Java?"},\n' +
+      '  {"tag": "Trade-off", "question": "When can over-applying Interface Segregation complicate your codebase"},\n' +
+      '  {"tag": "Deep Dive", "question": "How does Liskov Substitution Principle prevent fragile inheritance hierarchies in Java?"}\n' +
+      ']\n```';
+
+    const parsed = parseSuggestedQuestions(fencedJson, {
+      excludeQuestions: ['What is SOLID principle in Java?'],
+    });
+    assert.equal(parsed.length, 2);
+    assert.equal(parsed[0].tag, 'Deep Dive');
+    assert.equal(parsed[1].tag, 'Trade-off');
+    assert.ok(parsed[1].question.endsWith('?'));
+
+    const bulletFallback = [
+      '1. **Edge Case**: What happens if Dependency Inversion is used without an IoC container?',
+      '2. [Coding] How would you refactor an Open/Closed violation using Strategy pattern?',
+    ].join('\n');
+    const parsedBullets = parseSuggestedQuestions(bulletFallback);
+    assert.equal(parsedBullets.length, 2);
+    assert.equal(parsedBullets[0].tag, 'Edge Case');
+    assert.equal(parsedBullets[1].tag, 'Coding');
+
+    assert.equal(extractCoreQuestionText('🔊 "What is SOLID principle in Java?"'), 'What is SOLID principle in Java?');
+    assert.equal(isGenericScreenPrompt('Analyze & solve what is shown on my screen.'), true);
+    assert.equal(isGenericScreenPrompt('What is SOLID principle in Java?'), false);
+
+    const prompt = buildFollowUpPrompt({
+      question: 'What is SOLID principle in Java?',
+      recentQuestions: ['Explain OOP vs Functional programming'],
+      interviewMode: 'quick',
+    });
+    assert.match(prompt, /What is SOLID principle in Java\?/);
+    assert.match(prompt, /Explain OOP vs Functional programming/);
+  });
+
+  it('predicts follow-up questions with fast cache hits and excludes the current question', async () => {
+    clearFollowUpCache();
+    let calls = 0;
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async (_url, opts) => {
+      if (opts?.method === 'HEAD') return { ok: true };
+      calls++;
+      return {
+        ok: true,
+        json: async () => ({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify([
+                  { tag: 'Deep Dive', question: 'How does Spring implement Dependency Inversion with ApplicationContext?' },
+                  { tag: 'Example', question: 'Give a real refactoring example for the Open/Closed Principle in Java.' },
+                ]),
+              },
+            },
+          ],
+        }),
+      };
+    };
+
+    try {
+      initAI({
+        provider: 'openai',
+        apiKey: 'sk-proj-FollowUpUnitTestKey12345',
+        modelId: 'gpt-4o-mini',
+      });
+      const first = await predictFollowUpQuestions({ question: 'What is SOLID principle in Java?' });
+      assert.equal(first.cached, false);
+      assert.equal(first.questions.length, 2);
+      assert.equal(calls, 1);
+
+      const second = await predictFollowUpQuestions({ question: '  what is solid principle in java? ' });
+      assert.equal(second.cached, true);
+      assert.equal(second.questions.length, 2);
+      assert.equal(calls, 1);
+    } finally {
+      globalThis.fetch = origFetch;
+      clearFollowUpCache();
+    }
+  });
+});
+
+describe('Reliability Hardening: Empty-Stream Failover, Thinking Headroom, Timeouts & STT Cooldown', () => {
+  it('adds output headroom for thinking models and clamps gemini-2.5-pro minimum thinkingBudget cleanly', async () => {
+    const encoder = new TextEncoder();
+    const capturedBodies = [];
+
+    // 1. balanced/ultra-short where thinkingBudget (512) > maxOutputTokens (260) -> must expand maxOutputTokens
+    await streamAIRequestProxy(
+      {
+        provider: 'gemini',
+        modelId: 'gemini-2.5-flash',
+        parts: [{ text: 'Explain CAP theorem' }],
+        maxOutputTokens: 260,
+        thinkingBudget: 512,
+      },
+      {
+        getStoredKey: () => 'AIzaHeadroomTestKey12345',
+        fetchImpl: async (_url, opts) => {
+          capturedBodies.push(JSON.parse(opts.body));
+          return {
+            ok: true,
+            body: new ReadableStream({
+              start(controller) {
+                controller.enqueue(
+                  encoder.encode('data: {"candidates":[{"content":{"parts":[{"text":"CAP theorem OK"}]}}]}\n\n')
+                );
+                controller.close();
+              },
+            }),
+          };
+        },
+      }
+    );
+
+    assert.equal(capturedBodies[0].generationConfig.thinkingConfig.thinkingBudget, 512);
+    assert.ok(
+      capturedBodies[0].generationConfig.maxOutputTokens >= 512 + 320,
+      `Expected output headroom above 512 thinking tokens, got ${capturedBodies[0].generationConfig.maxOutputTokens}`
+    );
+
+    // 2. gemini-2.5-pro with requested thinkingBudget: 0 -> clamped to 128 + headroom (never sends 0)
+    await streamAIRequestProxy(
+      {
+        provider: 'gemini',
+        modelId: 'gemini-2.5-pro',
+        parts: [{ text: 'Explain Raft' }],
+        maxOutputTokens: 280,
+        thinkingBudget: 0,
+      },
+      {
+        getStoredKey: () => 'AIzaProMinBudgetTestKey12345',
+        fetchImpl: async (_url, opts) => {
+          capturedBodies.push(JSON.parse(opts.body));
+          return {
+            ok: true,
+            body: new ReadableStream({
+              start(controller) {
+                controller.enqueue(
+                  encoder.encode('data: {"candidates":[{"content":{"parts":[{"text":"Raft OK"}]}}]}\n\n')
+                );
+                controller.close();
+              },
+            }),
+          };
+        },
+      }
+    );
+
+    assert.equal(capturedBodies[1].generationConfig.thinkingConfig.thinkingBudget, 128);
+    assert.ok(capturedBodies[1].generationConfig.maxOutputTokens >= 128 + 320);
+  });
+
+  it('retries or fails over to fallback model when primary model returns empty / thought-only output', async () => {
+    const encoder = new TextEncoder();
+    const seenModels = [];
+
+    const result = await streamAIRequestProxy(
+      {
+        provider: 'gemini',
+        modelId: 'gemini-2.5-pro',
+        candidateModels: ['gemini-2.5-pro', 'gemini-flash-latest'],
+        parts: [{ text: 'What is ACID?' }],
+        maxOutputTokens: 300,
+        thinkingBudget: 256,
+      },
+      {
+        getStoredKey: () => 'AIzaEmptyFailoverKey12345',
+        fetchImpl: async (url) => {
+          const match = url.match(/models\/([^:]+):streamGenerateContent/);
+          const model = match ? decodeURIComponent(match[1]) : 'unknown';
+          seenModels.push(model);
+          if (model === 'gemini-2.5-pro') {
+            return {
+              ok: true,
+              body: new ReadableStream({
+                start(controller) {
+                  controller.enqueue(
+                    encoder.encode(
+                      'data: {"candidates":[{"finishReason":"MAX_TOKENS","content":{"parts":[{"text":"Internal thought only","thought":true}]}}]}\n\n'
+                    )
+                  );
+                  controller.close();
+                },
+              }),
+            };
+          }
+          return {
+            ok: true,
+            body: new ReadableStream({
+              start(controller) {
+                controller.enqueue(
+                  encoder.encode('data: {"candidates":[{"content":{"parts":[{"text":"ACID guarantees Atomicity."}]}}]}\n\n')
+                );
+                controller.close();
+              },
+            }),
+          };
+        },
+      }
+    );
+
+    assert.equal(result, 'ACID guarantees Atomicity.');
+    assert.ok(seenModels.includes('gemini-2.5-pro'));
+    assert.ok(seenModels.includes('gemini-flash-latest'));
+  });
+
+  it('aborts stalled primary stream on firstByteTimeoutMs and fails over immediately to fallback', async () => {
+    const encoder = new TextEncoder();
+    const attemptedModels = [];
+
+    const result = await streamAIRequestProxy(
+      {
+        provider: 'openai',
+        modelId: 'gpt-4o',
+        candidateModels: ['gpt-4o', 'gpt-4o-mini'],
+        parts: [{ text: 'Explain consistent hashing' }],
+      },
+      {
+        getStoredKey: () => 'sk-proj-TimeoutFailoverKey12345',
+        firstByteTimeoutMs: 60,
+        idleTimeoutMs: 60,
+        fetchImpl: async (_url, opts) => {
+          const body = JSON.parse(opts.body);
+          attemptedModels.push(body.model);
+          if (body.model === 'gpt-4o') {
+            return {
+              ok: true,
+              body: new ReadableStream({
+                start() {
+                  // Intentionally never enqueue or close to simulate hung connection
+                },
+              }),
+            };
+          }
+          return {
+            ok: true,
+            body: new ReadableStream({
+              start(controller) {
+                controller.enqueue(
+                  encoder.encode('data: {"choices":[{"delta":{"content":"Recovered fast!"}}]}\n\n')
+                );
+                controller.close();
+              },
+            }),
+          };
+        },
+      }
+    );
+
+    assert.deepEqual(attemptedModels, ['gpt-4o', 'gpt-4o-mini']);
+    assert.equal(result, 'Recovered fast!');
+  });
+
+  it('cools down live partial STT after 429 rate-limit while keeping non-partial error visibility', async () => {
+    let calls = 0;
+    const rateLimitClient = {
+      models: {
+        generateContentStream: async () => {
+          calls++;
+          const err = new Error('429 RESOURCE_EXHAUSTED');
+          err.status = 429;
+          throw err;
+        },
+      },
+    };
+
+    const first = await transcribeLiveSnippetProxy(
+      {
+        provider: 'gemini',
+        audioBase64: Buffer.from('RIFFdemo').toString('base64'),
+        mimeType: 'audio/wav',
+        isPartial: true,
+      },
+      {
+        getStoredKey: () => 'AIzaRateLimitSttKey12345',
+        createGeminiClientFn: () => rateLimitClient,
+      }
+    );
+    assert.equal(first.isSilence, true);
+    assert.match(first.error || '', /429/);
+    const callsAfterFirst = calls;
+
+    const second = await transcribeLiveSnippetProxy(
+      {
+        provider: 'gemini',
+        audioBase64: Buffer.from('RIFFdemo').toString('base64'),
+        mimeType: 'audio/wav',
+        isPartial: true,
+      },
+      {
+        getStoredKey: () => 'AIzaRateLimitSttKey12345',
+        createGeminiClientFn: () => rateLimitClient,
+      }
+    );
+    assert.equal(second.throttled, true);
+    assert.equal(calls, callsAfterFirst, 'Expected partial STT during cooldown not to hit Gemini API');
+  });
+});
+
+describe('Low-Latency Tuning: Gemini 3 thinkingLevel, Session Demotion & Prompt Compaction', () => {
+  it('uses thinkingLevel MINIMAL for Gemini 3 instant mode while keeping thinkingBudget for Gemini 2.5', async () => {
+    const encoder = new TextEncoder();
+    const capturedBodies = [];
+
+    await streamAIRequestProxy(
+      {
+        provider: 'gemini',
+        modelId: 'gemini-3-flash-preview',
+        parts: [{ text: 'What is SOLID?' }],
+        maxOutputTokens: 320,
+        thinkingBudget: 0,
+      },
+      {
+        getStoredKey: () => 'AIzaGemini3ThinkingLevelTestKey12345',
+        fetchImpl: async (_url, opts) => {
+          capturedBodies.push(JSON.parse(opts.body));
+          return {
+            ok: true,
+            body: new ReadableStream({
+              start(controller) {
+                controller.enqueue(
+                  encoder.encode('data: {"candidates":[{"content":{"parts":[{"text":"SOLID stands for 5 OOP principles."}]}}]}\n\n')
+                );
+                controller.close();
+              },
+            }),
+          };
+        },
+      }
+    );
+
+    assert.deepEqual(capturedBodies[0].generationConfig.thinkingConfig, { thinkingLevel: 'MINIMAL' });
+
+    await streamAIRequestProxy(
+      {
+        provider: 'gemini',
+        modelId: 'gemini-2.5-flash',
+        parts: [{ text: 'What is SOLID?' }],
+        maxOutputTokens: 320,
+        thinkingBudget: 0,
+      },
+      {
+        getStoredKey: () => 'AIzaGemini25ThinkingBudgetTestKey12345',
+        fetchImpl: async (_url, opts) => {
+          capturedBodies.push(JSON.parse(opts.body));
+          return {
+            ok: true,
+            body: new ReadableStream({
+              start(controller) {
+                controller.enqueue(
+                  encoder.encode('data: {"candidates":[{"content":{"parts":[{"text":"SOLID stands for 5 OOP principles."}]}}]}\n\n')
+                );
+                controller.close();
+              },
+            }),
+          };
+        },
+      }
+    );
+
+    assert.deepEqual(capturedBodies[1].generationConfig.thinkingConfig, { thinkingBudget: 0 });
+  });
+
+  it('demotes failing primary models per session key so subsequent turns route directly to the healthy fallback', async () => {
+    const encoder = new TextEncoder();
+    const turn1Models = [];
+    const turn2Models = [];
+    const secretKey = 'AIzaStickyDemotionTestKey987654321';
+
+    const makeFetch = (logArr) => async (url) => {
+      const match = url.match(/models\/([^:]+):streamGenerateContent/);
+      const model = match ? decodeURIComponent(match[1]) : 'unknown';
+      logArr.push(model);
+      if (model === 'gemini-dead-primary') {
+        return {
+          ok: false,
+          status: 404,
+          text: async () => JSON.stringify({ error: { message: 'models/gemini-dead-primary is not found' } }),
+        };
+      }
+      return {
+        ok: true,
+        body: new ReadableStream({
+          start(controller) {
+            controller.enqueue(
+              encoder.encode('data: {"candidates":[{"content":{"parts":[{"text":"Fast fallback reply"}]}}]}\n\n')
+            );
+            controller.close();
+          },
+        }),
+      };
+    };
+
+    const firstReply = await streamAIRequestProxy(
+      {
+        provider: 'gemini',
+        modelId: 'gemini-dead-primary',
+        candidateModels: ['gemini-dead-primary', 'gemini-flash-lite-latest'],
+        parts: [{ text: 'First question' }],
+        thinkingBudget: 0,
+      },
+      { getStoredKey: () => secretKey, fetchImpl: makeFetch(turn1Models) }
+    );
+    assert.equal(firstReply, 'Fast fallback reply');
+    assert.deepEqual(turn1Models, ['gemini-dead-primary', 'gemini-flash-lite-latest']);
+
+    const secondReply = await streamAIRequestProxy(
+      {
+        provider: 'gemini',
+        modelId: 'gemini-dead-primary',
+        candidateModels: ['gemini-dead-primary', 'gemini-flash-lite-latest'],
+        parts: [{ text: 'Second question' }],
+        thinkingBudget: 0,
+      },
+      { getStoredKey: () => secretKey, fetchImpl: makeFetch(turn2Models) }
+    );
+    assert.equal(secondReply, 'Fast fallback reply');
+    assert.deepEqual(turn2Models, ['gemini-flash-lite-latest']);
+  });
+
+  it('compacts system instruction and conversation history in instant mode compared to deep mode', () => {
+    const prevLatency = getLatencyMode();
+    const prevTuning = getResponseTuning();
+    const prevContext = getUserContext();
+
+    try {
+      const longResume = 'Senior Java Backend Engineer. '.repeat(350); // ~10,500 chars
+      const longJD = 'Looking for distributed systems architect. '.repeat(120); // ~5,160 chars
+      const longCustom = 'Always highlight scalability metrics. '.repeat(50); // ~1,900 chars
+
+      setUserContext({
+        resumeText: longResume,
+        jobDescription: longJD,
+        customInstructions: longCustom,
+      });
+      setResponseTuning({ length: 'short', tone: 'natural' });
+
+      setLatencyMode('instant');
+      const instantPrompt = buildSystemInstruction();
+
+      setLatencyMode('deep');
+      const deepPrompt = buildSystemInstruction();
+
+      assert.ok(
+        instantPrompt.length < deepPrompt.length * 0.55,
+        `Expected instant system instruction (${instantPrompt.length} chars) to be much smaller than deep (${deepPrompt.length} chars)`
+      );
+
+      const syntheticHistory = Array.from({ length: 12 }, (_, idx) => ([
+        { role: 'user', parts: [{ text: `Q${idx}: ` + 'Explain microservices fault tolerance '.repeat(30) }] },
+        { role: 'model', parts: [{ text: `A${idx}: ` + 'Use circuit breakers, bulkheads, and timeouts '.repeat(45) }] },
+      ])).flat();
+
+      const instantHist = getCompactedHistory('instant', syntheticHistory);
+      const deepHist = getCompactedHistory('deep', syntheticHistory);
+
+      assert.equal(instantHist.length, 4);
+      assert.equal(deepHist.length, 10);
+      assert.ok(instantHist[0].parts[0].text.length <= 453);
+      assert.ok(instantHist[1].parts[0].text.length <= 753);
+    } finally {
+      setLatencyMode(prevLatency);
+      setResponseTuning(prevTuning);
+      setUserContext(prevContext);
+    }
+  });
+});
+
+describe('Screen capture staging and extra-query flow', () => {
+  it('preserves optional extra query text when solving staged screenshot(s)', () => {
+    const snaps = [{ id: 's1', dataUrl: 'data:image/png;base64,AAA' }];
+    const withQuery = resolveQueuedSnapSubmission('  Explain time complexity of lines 12-20  ', snaps);
+    assert.equal(withQuery.text, 'Explain time complexity of lines 12-20');
+    assert.equal(withQuery.screenshots.length, 1);
+    assert.equal(withQuery.hasPayload, true);
+
+    const withoutQuery = resolveQueuedSnapSubmission('   ', snaps);
+    assert.equal(withoutQuery.text, '');
+    assert.equal(withoutQuery.screenshots.length, 1);
+    assert.equal(withoutQuery.hasPayload, true);
+
+    const empty = resolveQueuedSnapSubmission('', []);
+    assert.equal(empty.hasPayload, false);
+  });
+
+  it('keeps typed query text on smart-trigger when screenshots are staged', () => {
+    const snaps = [{ id: 's1', dataUrl: 'data:image/png;base64,AAA' }];
+    const queuedPlan = resolveSmartTriggerPlan({
+      isLoading: false,
+      queuedScreenshots: snaps,
+      inputText: '  Optimize the SQL join here  ',
+      isEarListening: false,
+    });
+    assert.deepEqual(queuedPlan, {
+      action: 'solve-queued',
+      text: 'Optimize the SQL join here',
+      screenshots: snaps,
+    });
+
+    const earPlan = resolveSmartTriggerPlan({
+      isLoading: false,
+      queuedScreenshots: [],
+      inputText: '',
+      isEarListening: true,
+    });
+    assert.equal(earPlan.action, 'answer-ear');
+
+    const capturePlan = resolveSmartTriggerPlan({
+      isLoading: false,
+      queuedScreenshots: [],
+      inputText: 'Review this error',
+      isEarListening: false,
+    });
+    assert.equal(capturePlan.action, 'capture-and-solve');
+    assert.equal(capturePlan.text, 'Review this error');
+  });
+
+  it('guides users to add an optional query or solve immediately when screens are staged', () => {
+    const single = getCaptureStageHint(1, '⌘S');
+    assert.match(single, /optional query/i);
+    assert.match(single, /⌘S/);
+
+    const multi = getCaptureStageHint(3, '⌘S');
+    assert.match(multi, /Part #3/);
+    assert.match(multi, /Solve All \(3\)/);
+  });
+});
+
+describe('Teleprompter and HUD voice source controls (src/utils/earControls.js)', () => {
+  it('exposes system, dual, and mic voice tracks and cycles cleanly', () => {
+    assert.deepEqual(
+      EAR_SOURCE_MODES.map((m) => m.id),
+      ['system', 'dual', 'mic']
+    );
+    assert.equal(getNextEarSourceMode('system'), 'dual');
+    assert.equal(getNextEarSourceMode('dual'), 'mic');
+    assert.equal(getNextEarSourceMode('mic'), 'system');
+    assert.equal(getEarSourceMeta('mic').shortLabel, 'Mic');
+    assert.equal(getEarSourceMeta('unknown').id, 'system');
+  });
+});
+
+describe('Advanced Smart Hearing question detection vs ignore filtering', () => {
+  it('detects direct, imperative, compound, and contextual interview questions', () => {
+    assert.equal(
+      classifyUtteranceIntent('What is the difference between optimistic and pessimistic locking?').intent,
+      'question'
+    );
+    assert.equal(
+      classifyUtteranceIntent('Walk me through your most challenging production outage').intent,
+      'question'
+    );
+    assert.equal(
+      classifyUtteranceIntent('Design a distributed rate limiter for an API gateway').intent,
+      'question'
+    );
+    assert.equal(
+      classifyUtteranceIntent('Hi, can you hear me? Great, explain CAP theorem').intent,
+      'question'
+    );
+    assert.equal(
+      classifyUtteranceIntent('Do you have any questions for us?').intent,
+      'question'
+    );
+    assert.equal(
+      classifyUtteranceIntent('What about time complexity', {
+        transcriptContext: '[Interviewer]: Implement an LRU cache',
+      }).intent,
+      'question'
+    );
+  });
+
+  it('ignores greetings, AV checks, backchannels, logistics, and declarative statements', () => {
+    const nonQuestions = [
+      'Good morning everyone',
+      'Can you hear me now?',
+      'Can you see my screen?',
+      'Okay, got it, makes sense',
+      'Hold on, let me share my screen',
+      'I pasted the link in the chat',
+      'Our backend team uses Go and Postgres',
+      'Today we have 45 minutes for this round',
+    ];
+    for (const phrase of nonQuestions) {
+      assert.equal(
+        classifyUtteranceIntent(phrase).intent,
+        'ignore',
+        `Expected "${phrase}" to be ignored`
+      );
+    }
+    assert.equal(classifyUtteranceIntent('   ').intent, 'silence');
+    assert.equal(isTrivialFillerOnly('Okay sure'), true);
+    assert.equal(isTrivialFillerOnly('Let me share my screen'), false);
+  });
+
+  it('parses [IGNORE], [SMALLTALK], [QUESTION], and partial streaming tags without flicker', () => {
+    const partialHeard = parseSmartAudioOutput('**Heard:** "Okay sounds good"');
+    assert.equal(partialHeard.classification, 'pending');
+
+    const partialTag = parseSmartAudioOutput('**Heard:** "Okay sounds good"\n[IG');
+    assert.equal(partialTag.classification, 'pending');
+    assert.equal(partialTag.answer, '');
+
+    const ignored = parseSmartAudioOutput('**Heard:** "Can you hear me?"\n[IGNORE]');
+    assert.equal(ignored.classification, 'ignore');
+    assert.equal(ignored.isSmallTalk, true);
+    assert.equal(ignored.heard, 'Can you hear me?');
+
+    const question = parseSmartAudioOutput('**Heard:** "What is SOLID?"\n[QUESTION]\nSingle Responsibility...');
+    assert.equal(question.classification, 'question');
+    assert.equal(question.isSmallTalk, false);
+    assert.equal(question.answer, 'Single Responsibility...');
+  });
+
+  it('filters STT noise hallucinations and blocks duplicate question re-answering within cooldown', () => {
+    assert.equal(isNoiseHallucination('[SILENCE]'), true);
+    assert.equal(isNoiseHallucination('(background noise)'), true);
+    assert.equal(isNoiseHallucination('Thanks for watching'), true);
+    assert.equal(isNoiseHallucination('you you you'), true);
+    assert.equal(isNoiseHallucination('...'), true);
+    assert.equal(isNoiseHallucination('What is the difference between TCP and UDP?'), false);
+
+    const now = 1_700_000_000_000;
+    const recent = [{ text: 'What is the difference between optimistic and pessimistic locking?', answeredAtMs: now - 10_000 }];
+    assert.equal(
+      isDuplicateQuestion('What is the difference between optimistic and pessimistic locking', recent, { nowMs: now }).isDuplicate,
+      true
+    );
+    assert.equal(
+      isDuplicateQuestion('Explain CAP theorem in distributed systems', recent, { nowMs: now }).isDuplicate,
+      false
+    );
+    assert.equal(
+      isDuplicateQuestion('What is the difference between optimistic and pessimistic locking?', recent, { nowMs: now + 60_000 }).isDuplicate,
+      false
+    );
+    assert.ok(computeQuestionSimilarity('How does Redis persistence work?', 'how does redis persistence work') >= 0.99);
+  });
+
+  it('strips raw deepgramKey from Vault IPC public view and rejects low-frequency rumble in systemAudioManager', () => {
+    const pub = sanitizeVaultPublicView({ deepgramKey: 'dg_secret_test_key_9988', activeProvider: 'gemini' });
+    assert.equal(pub.deepgramKey, undefined);
+    assert.equal(pub.hasDeepgramKey, true);
+    assert.equal(pub.deepgramKeyHint, 'dg_s••••9988');
+
+    systemAudioManager.stop();
+    systemAudioManager.isRunning = true;
+    const rumbleChunk = Buffer.alloc(6400);
+    for (let i = 0; i < 3200; i++) {
+      rumbleChunk.writeInt16LE(1400, i * 2);
+    }
+    let tappedFrames = 0;
+    systemAudioManager.onPcmFrame = () => { tappedFrames += 1; };
+    systemAudioManager.processPcmChunk(rumbleChunk);
+    assert.equal(tappedFrames, 1);
+    assert.equal(systemAudioManager.isSpeaking, false);
+    systemAudioManager.onPcmFrame = null;
+    systemAudioManager.stop();
+  });
+});
+
+describe('Live Spoken Progress & Rescue Cue Engine (src/utils/spokenProgress.js)', () => {
+  it('extracts checkpoints skipping code blocks and tracks covered vs missed critical points', () => {
+    const answerMd = [
+      '**Direct Answer:** Use a token bucket rate limiter backed by Redis Lua scripts for atomic checks.',
+      '- **Complexity:** Runs in O(1) time and O(n) space per active user key.',
+      '```js',
+      'const tokens = Math.min(cap, prev + elapsed * rate);',
+      '```',
+      '- **Edge Cases:** Handle Redis failover with a local in-memory circuit breaker fallback.',
+      '- **Trade-offs:** Token bucket allows short bursts while leaky bucket enforces smooth pacing.',
+    ].join('\n');
+
+    const checkpoints = extractAnswerCheckpoints(answerMd);
+    assert.equal(checkpoints.length, 4);
+    assert.equal(checkpoints[0].priority, 'critical');
+    assert.equal(checkpoints[1].priority, 'critical');
+
+    // Candidate speaks the direct answer + O(1) complexity aloud
+    const progress = evaluateSpokenProgress(checkpoints, [
+      'I would use a token bucket rate limiter using Redis Lua scripts for atomic execution.',
+      'It runs in constant time per user key.',
+    ]);
+    assert.equal(progress.coveredCount, 2);
+    assert.equal(progress.totalCount, 4);
+    assert.equal(progress.progressPct, 50);
+    assert.equal(progress.checkpoints[0].status, 'covered');
+    assert.equal(progress.checkpoints[1].status, 'covered');
+    assert.equal(progress.missedCritical.length, 2);
+
+    // Pausing for 2.8s surfaces a critical rescue cue pointing to Edge Cases
+    const cue = buildRescueCue(progress, { pauseMs: 2800, isCandidateSpeaking: false });
+    assert.ok(cue);
+    assert.equal(cue.type, 'critical');
+    assert.match(cue.headline, /Edge Cases/i);
+    assert.equal(cue.targetCheckpointId, checkpoints[2].id);
+
+    // While actively speaking, rescue cue stays suppressed
+    assert.equal(buildRescueCue(progress, { pauseMs: 5000, isCandidateSpeaking: true }), null);
+
+    // Rendered Markdown block matcher locates the covered bullet
+    const matched = matchRenderedBlockToCheckpoint(
+      'Complexity: Runs in O(1) time and O(n) space per active user key.',
+      progress.checkpoints
+    );
+    assert.equal(matched?.id, checkpoints[1].id);
+    assert.equal(matched?.status, 'covered');
+  });
+
+  it('supports manual checkpoint toggling and returns a completion cue at 100%', () => {
+    const cps = extractAnswerCheckpoints(
+      '- **Caching:** Add Redis read-through cache with 60s TTL.\n- **Sharding:** Partition orders table by tenant ID.'
+    );
+    const done = evaluateSpokenProgress(cps, [], { manualCoveredIds: new Set(cps.map((c) => c.id)) });
+    assert.equal(done.progressPct, 100);
+    const cue = buildRescueCue(done, { pauseMs: 0, isCandidateSpeaking: false });
+    assert.equal(cue?.type, 'complete');
   });
 });

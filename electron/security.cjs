@@ -71,6 +71,8 @@ function sanitizeVaultPublicView(vaultData = {}, { encryptionAvailable = true } 
   const safe = Object.create(null);
   const hasKeys = { gemini: false, openai: false, claude: false };
   const keyHints = { gemini: '', openai: '', claude: '' };
+  let hasDeepgramKey = false;
+  let deepgramKeyHint = '';
 
   if (vaultData && typeof vaultData === 'object') {
     for (const [k, v] of Object.entries(vaultData)) {
@@ -81,12 +83,22 @@ function sanitizeVaultPublicView(vaultData = {}, { encryptionAvailable = true } 
         keyHints[k] = maskApiKey(clean);
         continue;
       }
+      if (k === 'deepgramKey' || k === 'deepgram') {
+        const cleanDg = normalizeSecretInput(v);
+        if (cleanDg) {
+          hasDeepgramKey = true;
+          deepgramKeyHint = maskApiKey(cleanDg);
+        }
+        continue;
+      }
       safe[k] = v;
     }
   }
 
   safe.hasKeys = hasKeys;
   safe.keyHints = keyHints;
+  safe.hasDeepgramKey = hasDeepgramKey;
+  safe.deepgramKeyHint = deepgramKeyHint;
   safe.encryptionAvailable = Boolean(encryptionAvailable);
   return safe;
 }

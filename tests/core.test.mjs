@@ -60,12 +60,6 @@ import {
   computeQuestionSimilarity,
   isDuplicateQuestion,
 } from '../src/utils/smartHearing.js';
-import {
-  extractAnswerCheckpoints,
-  evaluateSpokenProgress,
-  buildRescueCue,
-  matchRenderedBlockToCheckpoint,
-} from '../src/utils/spokenProgress.js';
 import { formatResponseSeconds } from '../src/utils/timeFormat.js';
 import {
   buildSectionSavePayload,
@@ -81,12 +75,17 @@ import {
   extractCoreQuestionText,
   isGenericScreenPrompt,
 } from '../src/utils/followUpQuestions.js';
+import {
+  highlightCodeLines,
+  getLanguageDisplayLabel,
+} from '../src/utils/codeHighlight.js';
 
 const require = createRequire(import.meta.url);
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const systemAudioManager = require('../electron/systemAudioManager.cjs');
+const { AsyncActivityLogger } = require('../electron/logger.cjs');
 const { extractResumeFromFile, stripRtfToText } = require('../electron/resumeExtractor.cjs');
 const {
   maskApiKey,
@@ -477,8 +476,8 @@ describe('System Audio VAD, Rolling Partial Snapshots & WAV Framing (electron/sy
   it('configures VAD speed profiles and falls back cleanly on unknown profile', () => {
     const instant = systemAudioManager.setVadConfig({ speedProfile: 'instant' });
     assert.equal(instant.speedProfile, 'instant');
-    assert.equal(instant.shortSilenceMs, 850);
-    assert.equal(instant.longSilenceMs, 1250);
+    assert.equal(instant.shortSilenceMs, 600);
+    assert.equal(instant.longSilenceMs, 950);
 
     const balanced = systemAudioManager.setVadConfig({ speedProfile: 'balanced' });
     assert.equal(balanced.speedProfile, 'balanced');
@@ -551,7 +550,7 @@ describe('System Audio VAD, Rolling Partial Snapshots & WAV Framing (electron/sy
 
     systemAudioManager.processPcmChunk(halfSecLoud);
     assert.equal(systemAudioManager.isSpeaking, true);
-    // Simulate a 500ms mid-question pause: must NOT satisfy shortSilenceMs (850ms)
+    // Simulate a 500ms mid-question pause: must NOT satisfy shortSilenceMs (600ms)
     const pauseMs = 500;
     assert.equal(pauseMs >= systemAudioManager.shortSilenceMs, false);
 
@@ -1939,61 +1938,72 @@ describe('Advanced Smart Hearing question detection vs ignore filtering', () => 
   });
 });
 
-describe('Live Spoken Progress & Rescue Cue Engine (src/utils/spokenProgress.js)', () => {
-  it('extracts checkpoints skipping code blocks and tracks covered vs missed critical points', () => {
-    const answerMd = [
-      '**Direct Answer:** Use a token bucket rate limiter backed by Redis Lua scripts for atomic checks.',
-      '- **Complexity:** Runs in O(1) time and O(n) space per active user key.',
-      '```js',
-      'const tokens = Math.min(cap, prev + elapsed * rate);',
-      '```',
-      '- **Edge Cases:** Handle Redis failover with a local in-memory circuit breaker fallback.',
-      '- **Trade-offs:** Token bucket allows short bursts while leaky bucket enforces smooth pacing.',
+describe('IDE Syntax Highlighter (src/utils/codeHighlight.js)', () => {
+  it('tokenizes Java, Python, SQL, and JSON with semantic colors and preserves line count', () => {
+    const javaCode = [
+      '@Override',
+      'public String greet(int count) {',
+      '  // return greeting',
+      '  return "Hello " + count;',
+      '}',
     ].join('\n');
+    const javaLines = highlightCodeLines(javaCode, 'java');
+    assert.equal(javaLines.length, 5);
+    assert.ok(javaLines[0].some((t) => t.type === 'annotation' && t.value === '@Override'));
+    assert.ok(javaLines[1].some((t) => t.type === 'keyword' && t.value === 'public'));
+    assert.ok(javaLines[1].some((t) => t.type === 'type' && t.value === 'String'));
+    assert.ok(javaLines[1].some((t) => t.type === 'function' && t.value === 'greet'));
+    assert.ok(javaLines[2].some((t) => t.type === 'comment'));
+    assert.ok(javaLines[3].some((t) => t.type === 'string' && t.value === '"Hello "'));
 
-    const checkpoints = extractAnswerCheckpoints(answerMd);
-    assert.equal(checkpoints.length, 4);
-    assert.equal(checkpoints[0].priority, 'critical');
-    assert.equal(checkpoints[1].priority, 'critical');
+    const sqlLines = highlightCodeLines('SELECT id FROM users WHERE active = 1 -- active', 'sql');
+    assert.ok(sqlLines[0].some((t) => t.type === 'keyword' && t.value === 'SELECT'));
+    assert.ok(sqlLines[0].some((t) => t.type === 'number' && t.value === '1'));
+    assert.ok(sqlLines[0].some((t) => t.type === 'comment'));
 
-    // Candidate speaks the direct answer + O(1) complexity aloud
-    const progress = evaluateSpokenProgress(checkpoints, [
-      'I would use a token bucket rate limiter using Redis Lua scripts for atomic execution.',
-      'It runs in constant time per user key.',
-    ]);
-    assert.equal(progress.coveredCount, 2);
-    assert.equal(progress.totalCount, 4);
-    assert.equal(progress.progressPct, 50);
-    assert.equal(progress.checkpoints[0].status, 'covered');
-    assert.equal(progress.checkpoints[1].status, 'covered');
-    assert.equal(progress.missedCritical.length, 2);
+    const jsonLines = highlightCodeLines('{"status": "ok", "retry": false}', 'json');
+    assert.ok(jsonLines[0].some((t) => t.type === 'property' && t.value === '"status"'));
+    assert.ok(jsonLines[0].some((t) => t.type === 'string' && t.value === '"ok"'));
+    assert.ok(jsonLines[0].some((t) => t.type === 'boolean' && t.value === 'false'));
 
-    // Pausing for 2.8s surfaces a critical rescue cue pointing to Edge Cases
-    const cue = buildRescueCue(progress, { pauseMs: 2800, isCandidateSpeaking: false });
-    assert.ok(cue);
-    assert.equal(cue.type, 'critical');
-    assert.match(cue.headline, /Edge Cases/i);
-    assert.equal(cue.targetCheckpointId, checkpoints[2].id);
-
-    // While actively speaking, rescue cue stays suppressed
-    assert.equal(buildRescueCue(progress, { pauseMs: 5000, isCandidateSpeaking: true }), null);
-
-    // Rendered Markdown block matcher locates the covered bullet
-    const matched = matchRenderedBlockToCheckpoint(
-      'Complexity: Runs in O(1) time and O(n) space per active user key.',
-      progress.checkpoints
-    );
-    assert.equal(matched?.id, checkpoints[1].id);
-    assert.equal(matched?.status, 'covered');
+    assert.equal(getLanguageDisplayLabel('ts'), 'TypeScript');
+    assert.equal(getLanguageDisplayLabel('py'), 'Python');
+    assert.equal(getLanguageDisplayLabel('java'), 'Java');
   });
+});
 
-  it('supports manual checkpoint toggling and returns a completion cue at 100%', () => {
-    const cps = extractAnswerCheckpoints(
-      '- **Caching:** Add Redis read-through cache with 60s TTL.\n- **Sharding:** Partition orders table by tenant ID.'
-    );
-    const done = evaluateSpokenProgress(cps, [], { manualCoveredIds: new Set(cps.map((c) => c.id)) });
-    assert.equal(done.progressPct, 100);
-    const cue = buildRescueCue(done, { pauseMs: 0, isCandidateSpeaking: false });
-    assert.equal(cue?.type, 'complete');
+describe('Zero-Overhead Async Activity Logger (electron/logger.cjs)', () => {
+  it('buffers JSONL asynchronously, redacts secrets/base64, filters by category, and clears cleanly', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vivek-log-test-'));
+    const log = new AsyncActivityLogger();
+    log.init(tmpDir);
+    try {
+      log.info('ai', 'stream_complete', {
+        ttftMs: 420,
+        apiKey: 'AIzaSecretKey1234567890',
+        note: 'Key sk-ant-secret9876543210 leaked',
+        screenshot: 'data:image/png;base64,iVBORw0KGgoAAAANS',
+      });
+      log.error('ear', 'stt_error', { message: 'timeout' });
+
+      const aiOnly = log.getRecentLogs({ category: 'ai' });
+      assert.equal(aiOnly.length, 1);
+      assert.equal(aiOnly[0].data.apiKey, '[REDACTED]');
+      assert.equal(aiOnly[0].data.note.includes('sk-ant-secret'), false);
+      assert.match(aiOnly[0].data.screenshot, /^\[base64:/);
+
+      await log.flushAsync();
+      const diskText = fs.readFileSync(log.getLogFilePath(), 'utf8');
+      assert.equal(diskText.includes('AIzaSecretKey1234567890'), false);
+      assert.equal(diskText.includes('sk-ant-secret9876543210'), false);
+      assert.match(diskText, /"event":"stream_complete"/);
+      assert.match(diskText, /"event":"stt_error"/);
+
+      await log.clearLogs();
+      assert.equal(log.getRecentLogs().length, 0);
+      assert.equal(fs.existsSync(log.getLogFilePath()), false);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

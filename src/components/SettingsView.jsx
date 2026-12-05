@@ -12,6 +12,7 @@ import {
 } from '../ai';
 import { isMacPlatform } from '../utils/platform';
 import { formatResponseSeconds } from '../utils/timeFormat';
+import { copyTextSafely } from '../utils/clipboard';
 import { buildSectionSavePayload, getSectionDirtyState } from '../utils/settingsSections';
 import {
   DEFAULT_ANSWER_BOX_WIDTH,
@@ -36,6 +37,7 @@ const QUICK_NAV = [
   { id: 'sec-api', label: '🔑 AI & Key' },
   { id: 'sec-tuning', label: '🎛️ AI Tuning' },
   { id: 'sec-display', label: '✨ Display' },
+  { id: 'sec-logs', label: '📜 Logs' },
 ];
 
 const PREFERRED_DEFAULT_MODELS = {
@@ -86,6 +88,8 @@ function compactModelEntry(m, available = true) {
 
 export default function SettingsView({
   isReady = false,
+  cursorStealth = true,
+  onToggleCursorStealth,
   currentProvider = 'gemini',
   savedHasKeys = { gemini: false, openai: false, claude: false },
   savedKeyHints = { gemini: '', openai: '', claude: '' },
@@ -218,6 +222,20 @@ export default function SettingsView({
   });
   const [savingSection, setSavingSection] = useState(null);
   const [hasPendingScanChanges, setHasPendingScanChanges] = useState(false);
+  const [showLogViewer, setShowLogViewer] = useState(false);
+  const [logEntries, setLogEntries] = useState([]);
+  const [logFilePath, setLogFilePath] = useState('');
+  const [logCategoryFilter, setLogCategoryFilter] = useState('all');
+  const [logStatusMsg, setLogStatusMsg] = useState('');
+
+  const refreshLogs = useCallback(async (category = logCategoryFilter) => {
+    if (!window.ghostly?.getRecentLogs) return;
+    const res = await window.ghostly.getRecentLogs({ limit: 150, category });
+    if (res?.ok) {
+      setLogEntries(Array.isArray(res.entries) ? [...res.entries].reverse() : []);
+      setLogFilePath(res.logFilePath || '');
+    }
+  }, [logCategoryFilter]);
   const [savedSnapshot, setSavedSnapshot] = useState(() => ({
     resume: currentResume || '',
     resumeFileName: currentResumeFileName || '',
@@ -1947,6 +1965,23 @@ export default function SettingsView({
             </div>
           </div>
 
+          <div className="opacity-control-group">
+            <div className="opacity-sub-header">
+              <span className="opacity-sub-title">🖱️ Cursor Stealth (Lock Arrow Pointer)</span>
+              <button
+                type="button"
+                className={`opacity-sync-btn ${cursorStealth ? 'cursor-stealth-on' : ''}`}
+                onClick={() => onToggleCursorStealth?.()}
+                data-tip="Keep default OS arrow cursor across the entire HUD so it never flips to a hand or I-beam during screen shares"
+              >
+                {cursorStealth ? '✓ On' : 'Off'}
+              </button>
+            </div>
+            <p className="settings-desc">
+              Prevents your mouse cursor from changing to a hand pointer, text I-beam, or resize arrows when hovering over the invisible HUD during screen sharing.
+            </p>
+          </div>
+
           <div className="opacity-preview-stage" aria-label="Display & answer box live preview">
             <div
               className="opacity-preview-outer"
@@ -2005,6 +2040,118 @@ export default function SettingsView({
               }`}
             >
               {sectionFeedback.display.message}
+            </div>
+          )}
+        </section>
+
+        {/* ══ SECTION 6: ACTIVITY LOGS ══ */}
+        <section id="sec-logs" className="settings-card">
+          <div className="section-header-row">
+            <div className="section-title-group">
+              <span className="section-num-badge">6</span>
+              <h3 className="settings-title">📜 Activity Logs (Zero-Overhead)</h3>
+            </div>
+            <span className="context-status-badge">Async · Auto-Redacted</span>
+          </div>
+          <p className="settings-desc">
+            Tracks app events, AI response timings (TTFT &amp; total ms), Meeting Ear captures, screen snaps, and errors in the background without affecting response speed. API keys &amp; media payloads are automatically redacted.
+          </p>
+
+          <div className="resume-toolbar">
+            <button
+              type="button"
+              className="btn-secondary-sm"
+              onClick={async () => {
+                const next = !showLogViewer;
+                setShowLogViewer(next);
+                if (next) await refreshLogs(logCategoryFilter);
+              }}
+            >
+              {showLogViewer ? '🙈 Hide Live Log' : '👁️ View Activity Log'}
+            </button>
+            <button
+              type="button"
+              className="btn-secondary-sm"
+              onClick={async () => {
+                await window.ghostly?.openLogsFolder?.();
+              }}
+            >
+              📂 Open Logs Folder
+            </button>
+            <button
+              type="button"
+              className="btn-secondary-sm"
+              onClick={async () => {
+                const res = await window.ghostly?.getRecentLogs?.({ limit: 200, category: logCategoryFilter });
+                const lines = (res?.entries || []).map((e) => JSON.stringify(e)).join('\n');
+                const ok = await copyTextSafely(lines || 'No logs recorded yet.');
+                setLogStatusMsg(ok ? '✓ Copied recent logs to clipboard' : 'Copy failed');
+                setTimeout(() => setLogStatusMsg(''), 2200);
+              }}
+            >
+              📋 Copy Logs
+            </button>
+            <button
+              type="button"
+              className="btn-secondary-sm btn-danger-sm"
+              onClick={async () => {
+                await window.ghostly?.clearLogs?.();
+                setLogEntries([]);
+                setLogStatusMsg('✓ Logs cleared');
+                setTimeout(() => setLogStatusMsg(''), 2000);
+              }}
+            >
+              🗑️ Clear
+            </button>
+          </div>
+
+          {logStatusMsg && <div className="settings-inline-alert alert-success">{logStatusMsg}</div>}
+
+          {showLogViewer && (
+            <div className="activity-log-viewer">
+              <div className="activity-log-toolbar">
+                <div className="activity-log-filters">
+                  {['all', 'ai', 'ear', 'chat', 'screen', 'settings', 'app', 'system'].map((cat) => (
+                    <button
+                      key={cat}
+                      type="button"
+                      className={`activity-log-chip ${logCategoryFilter === cat ? 'activity-log-chip-active' : ''}`}
+                      onClick={async () => {
+                        setLogCategoryFilter(cat);
+                        await refreshLogs(cat);
+                      }}
+                    >
+                      {cat}
+                    </button>
+                  ))}
+                </div>
+                <button
+                  type="button"
+                  className="activity-log-chip"
+                  onClick={() => refreshLogs(logCategoryFilter)}
+                >
+                  ↻ Refresh
+                </button>
+              </div>
+
+              {logFilePath && <div className="activity-log-path">{logFilePath}</div>}
+
+              <div className="activity-log-list">
+                {logEntries.length === 0 ? (
+                  <div className="activity-log-empty">No activity logged yet for this filter.</div>
+                ) : (
+                  logEntries.map((entry, idx) => (
+                    <div key={`${entry.ts}-${idx}`} className={`activity-log-row log-level-${entry.level || 'info'}`}>
+                      <span className="log-ts">{(entry.ts || '').slice(11, 23)}</span>
+                      <span className="log-cat">{entry.category}</span>
+                      <span className="log-evt">{entry.event}</span>
+                      {entry.data && (
+                        <span className="log-data">{JSON.stringify(entry.data)}</span>
+                      )}
+                    </div>
+                  ))
+                )}
+              </div>
             </div>
           )}
         </section>

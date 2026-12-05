@@ -112,7 +112,7 @@ export const LATENCY_PROFILES = [
     id: 'instant',
     label: '⚡ Instant',
     shortLabel: '⚡ Fast',
-    desc: 'Zero-think low-latency streaming (<1s) + 850ms voice trigger',
+    desc: 'Zero-think low-latency streaming (<1s) + 600ms voice trigger',
     thinkingBudget: 0,
     reasoningEffort: 'low',
     historyLimit: 4,
@@ -703,8 +703,8 @@ export function getCompactedHistory(latencyId = currentLatencyId, history = text
   if (profile.id === 'deep') {
     return slice;
   }
-  const userCap = profile.id === 'instant' ? 450 : 900;
-  const modelCap = profile.id === 'instant' ? 750 : 1400;
+  const userCap = profile.id === 'instant' ? 350 : 900;
+  const modelCap = profile.id === 'instant' ? 550 : 1400;
   return slice.map((turn) => {
     const cap = turn?.role === 'user' ? userCap : modelCap;
     const parts = Array.isArray(turn?.parts)
@@ -732,9 +732,9 @@ export function buildSystemInstruction() {
   const lengthObj = getResponseLengthObj(currentResponseLength);
   const toneObj = getResponseToneObj(currentResponseTone);
   const isCompact = profile.id === 'instant' && currentResponseLength !== 'detailed';
-  const resumeLimit = isCompact ? 2400 : profile.id === 'balanced' ? 5400 : 9000;
-  const jdLimit = isCompact ? 1000 : profile.id === 'balanced' ? 2200 : 3500;
-  const customLimit = isCompact ? 700 : 1200;
+  const resumeLimit = isCompact ? 1600 : profile.id === 'balanced' ? 5400 : 9000;
+  const jdLimit = isCompact ? 700 : profile.id === 'balanced' ? 2200 : 3500;
+  const customLimit = isCompact ? 450 : 1200;
 
   // Keep static persona + Resume + JD + Custom Instructions at the prefix so
   // OpenAI / Gemini / Claude prompt prefix caches hit across turns & mode switches.

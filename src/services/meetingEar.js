@@ -10,7 +10,7 @@
  */
 
 const MIC_VAD_PROFILES = {
-  instant: { shortSilenceMs: 850, longSilenceMs: 1250, minSpeechDurationMs: 320 },
+  instant: { shortSilenceMs: 600, longSilenceMs: 950, minSpeechDurationMs: 280 },
   balanced: { shortSilenceMs: 1450, longSilenceMs: 1950, minSpeechDurationMs: 420 },
   deep: { shortSilenceMs: 2200, longSilenceMs: 2800, minSpeechDurationMs: 500 },
 };

@@ -187,4 +187,12 @@ contextBridge.exposeInMainWorld('ghostly', {
     ipcRenderer.on('screenshot-error', handler);
     return () => ipcRenderer.removeListener('screenshot-error', handler);
   },
+
+  // ─── Zero-Overhead Activity Logging ─────────────────────────────
+  logEvent: (entry) => {
+    ipcRenderer.send('log-event', entry);
+  },
+  getRecentLogs: (options) => ipcRenderer.invoke('get-recent-logs', options),
+  openLogsFolder: () => ipcRenderer.invoke('open-logs-folder'),
+  clearLogs: () => ipcRenderer.invoke('clear-logs'),
 });

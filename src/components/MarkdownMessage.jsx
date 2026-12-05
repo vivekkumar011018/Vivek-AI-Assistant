@@ -1,8 +1,12 @@
-import { memo, useState } from 'react';
+import { memo, useMemo, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { copyTextSafely } from '../utils/clipboard';
-import { matchRenderedBlockToCheckpoint } from '../utils/spokenProgress';
+import {
+  getLanguageDisplayLabel,
+  highlightCodeLines,
+  normalizeLanguage,
+} from '../utils/codeHighlight';
 
 function sanitizeHref(rawHref) {
   if (typeof rawHref !== 'string') return null;
@@ -17,21 +21,18 @@ function sanitizeHref(rawHref) {
   }
 }
 
-function extractPlainText(node) {
-  if (node === null || node === undefined || typeof node === 'boolean') return '';
-  if (typeof node === 'string' || typeof node === 'number') return String(node);
-  if (Array.isArray(node)) return node.map(extractPlainText).join('');
-  if (typeof node === 'object' && node.props && node.props.children !== undefined) {
-    return extractPlainText(node.props.children);
-  }
-  return '';
-}
-
 function CodeBlock({ children, className }) {
   const [copied, setCopied] = useState(false);
-  const match = /language-(\w+)/.exec(className || '');
-  const language = match ? match[1] : 'text';
+  const [wrapLines, setWrapLines] = useState(false);
+  const match = /language-([\w+-]+)/.exec(className || '');
+  const language = normalizeLanguage(match ? match[1] : 'text');
+  const displayLang = getLanguageDisplayLabel(language);
   const codeString = String(children).replace(/\n$/, '');
+
+  const highlightedLines = useMemo(
+    () => highlightCodeLines(codeString, language),
+    [codeString, language]
+  );
 
   const handleCopy = async () => {
     const ok = await copyTextSafely(codeString);
@@ -44,62 +45,79 @@ function CodeBlock({ children, className }) {
   return (
     <div className="code-block-wrapper">
       <div className="code-block-header">
-        <span className="code-block-lang">{language}</span>
-        <button
-          type="button"
-          className="code-copy-btn"
-          onClick={handleCopy}
-          data-tip="Copy code to clipboard"
-        >
-          {copied ? '✓ Copied' : '📋 Copy'}
-        </button>
+        <div className="code-block-header-left">
+          <span className="code-window-dots" aria-hidden="true">
+            <span className="code-dot code-dot-red" />
+            <span className="code-dot code-dot-amber" />
+            <span className="code-dot code-dot-green" />
+          </span>
+          <span className="code-block-lang">{displayLang}</span>
+          <span className="code-block-lines-count">
+            {highlightedLines.length} {highlightedLines.length === 1 ? 'line' : 'lines'}
+          </span>
+        </div>
+        <div className="code-block-header-actions">
+          <button
+            type="button"
+            className={`code-copy-btn ${wrapLines ? 'code-btn-active' : ''}`}
+            onClick={() => setWrapLines((w) => !w)}
+            data-tip={wrapLines ? 'Disable line wrap' : 'Wrap long lines'}
+          >
+            {wrapLines ? '↩ Wrapped' : '↩ Wrap'}
+          </button>
+          <button
+            type="button"
+            className="code-copy-btn"
+            onClick={handleCopy}
+            data-tip="Copy code to clipboard"
+          >
+            {copied ? '✓ Copied' : '📋 Copy'}
+          </button>
+        </div>
       </div>
-      <pre className="code-block-pre">
-        <code>{codeString}</code>
-      </pre>
+      <div className={`code-block-body ${wrapLines ? 'code-block-wrap' : ''}`}>
+        <pre className="code-block-pre">
+          <code className="code-block-code">
+            {highlightedLines.map((lineTokens, lineIdx) => (
+              <span key={lineIdx} className="code-line">
+                <span className="code-line-num" aria-hidden="true">
+                  {lineIdx + 1}
+                </span>
+                <span className="code-line-content">
+                  {lineTokens.length === 0
+                    ? '\u00A0'
+                    : lineTokens.map((tok, tokIdx) =>
+                        tok.type === 'plain' ? (
+                          tok.value
+                        ) : (
+                          <span key={tokIdx} className={`tok-${tok.type}`}>
+                            {tok.value}
+                          </span>
+                        )
+                      )}
+                </span>
+              </span>
+            ))}
+          </code>
+        </pre>
+      </div>
     </div>
   );
 }
 
-function MarkdownMessage({ content, spokenProgress = null, rescueTargetId = null }) {
-  const checkpoints = spokenProgress?.checkpoints;
-  const hasTracking = Array.isArray(checkpoints) && checkpoints.length > 0 && spokenProgress.coveredCount > 0 || Boolean(rescueTargetId) || Boolean(spokenProgress?.hasSpoken);
-
-  const getSpokenBlockClass = (children) => {
-    if (!hasTracking || !checkpoints) return '';
-    const plain = extractPlainText(children);
-    const matched = matchRenderedBlockToCheckpoint(plain, checkpoints);
-    if (!matched) return '';
-    if (matched.status === 'covered') return 'spoken-item-covered';
-    if (rescueTargetId && matched.id === rescueTargetId) return 'spoken-item-rescue';
-    if (matched.status === 'partial') return 'spoken-item-active';
-    return '';
-  };
-
+function MarkdownMessage({ content }) {
   return (
     <div className="markdown-body">
       <ReactMarkdown
         remarkPlugins={[remarkGfm]}
         components={{
-          li({ children, ...props }) {
-            const cls = getSpokenBlockClass(children);
-            return (
-              <li className={cls || undefined} {...props}>
-                {children}
-              </li>
-            );
+          pre({ children }) {
+            return <>{children}</>;
           },
-          p({ children, ...props }) {
-            const cls = getSpokenBlockClass(children);
-            return (
-              <p className={cls || undefined} {...props}>
-                {children}
-              </p>
-            );
-          },
-          code({ inline, className, children, ...props }) {
-            const hasNewlines = String(children).includes('\n');
-            if (!inline && (className || hasNewlines)) {
+          code({ className, children, ...props }) {
+            const text = String(children);
+            const isBlock = Boolean(className) || text.includes('\n');
+            if (isBlock) {
               return <CodeBlock className={className}>{children}</CodeBlock>;
             }
             return (

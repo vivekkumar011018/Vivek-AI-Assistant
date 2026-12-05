@@ -5,8 +5,19 @@ const path = require('path');
 const fs = require('fs');
 const systemAudioManager = require('./systemAudioManager.cjs');
 const deepgramClient = require('./deepgramClient.cjs');
+const logger = require('./logger.cjs');
 const crypto = require('crypto');
 const { extractResumeFromFile } = require('./resumeExtractor.cjs');
+
+logger.init(path.join(app.getPath('userData'), 'logs'));
+logger.info('app', 'main_boot', { platform: process.platform, electron: process.versions.electron });
+
+process.on('uncaughtException', (err) => {
+  logger.error('system', 'main_uncaught_exception', { message: err?.message || String(err) });
+});
+process.on('unhandledRejection', (reason) => {
+  logger.error('system', 'main_unhandled_rejection', { message: reason?.message || String(reason) });
+});
 const {
   PROVIDER_IDS,
   normalizeSecretInput,
@@ -526,13 +537,10 @@ function secureHandle(channel, handler) {
 function createWindow() {
   const { width: workWidth, x: workX, y: workY } = screen.getPrimaryDisplay().workArea;
   const defaultHudWidth = 400;
-  const defaultSideDockWidth = 272;
-  const canStartWithDock = workWidth >= defaultHudWidth + defaultSideDockWidth + 32;
-  const initialSideWidth = canStartWithDock ? defaultSideDockWidth : 0;
-  const initialWidth = Math.min(workWidth - 16, defaultHudWidth + initialSideWidth);
+  const initialWidth = Math.min(workWidth - 16, defaultHudWidth);
   const initialX = Math.max(workX + 6, workX + workWidth - initialWidth - 20);
 
-  appliedSidePanelWidth = initialSideWidth;
+  appliedSidePanelWidth = 0;
 
   win = new BrowserWindow({
     width: initialWidth,
@@ -887,7 +895,7 @@ secureHandle('ai-discover-models', async (_event, payload = {}) => {
   activeAiControllers.set(requestId, controller);
 
   try {
-    return await discoverAndTestModelsProxy(payload, {
+    const discRes = await discoverAndTestModelsProxy(payload, {
       getStoredKey,
       signal: controller.signal,
       onProgress: (prog) => {
@@ -896,10 +904,18 @@ secureHandle('ai-discover-models', async (_event, payload = {}) => {
         }
       },
     });
+    logger.info('ai', 'model_scan_complete', {
+      provider: discRes?.provider || payload?.provider || 'gemini',
+      ok: Boolean(discRes?.ok),
+      available: discRes?.availableModels?.length || 0,
+      unavailable: discRes?.unavailableModels?.length || 0,
+    });
+    return discRes;
   } catch (err) {
     if (controller.signal.aborted || err?.name === 'AbortError') {
       return { ok: false, aborted: true, availableModels: [], unavailableModels: [] };
     }
+    logger.error('ai', 'model_scan_error', { provider: payload?.provider || 'gemini', error: err?.message });
     return {
       ok: false,
       provider: payload?.provider || 'gemini',
@@ -918,6 +934,17 @@ secureHandle('ai-stream-start', async (_event, payload = {}) => {
     : `stream-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   const controller = new AbortController();
   activeAiControllers.set(requestId, controller);
+  const hasMedia = Array.isArray(payload?.parts) && payload.parts.some((p) => Boolean(p?.inlineData || p?.inlineAudioRef));
+  let loggedFirstToken = false;
+  let finalMeta = null;
+
+  logger.info('ai', 'stream_start', {
+    provider: payload?.provider || 'gemini',
+    modelId: payload?.modelId || '',
+    hasMedia,
+    historyTurns: Array.isArray(payload?.history) ? payload.history.length : 0,
+    thinkingBudget: payload?.thinkingBudget ?? null,
+  });
 
   try {
     const fullText = await streamAIRequestProxy(payload, {
@@ -928,6 +955,11 @@ secureHandle('ai-stream-start', async (_event, payload = {}) => {
         if (win && !win.isDestroyed()) {
           win.webContents.send('ai-stream-event', { requestId, type: 'meta', meta });
         }
+        if (!loggedFirstToken && meta?.ttftMs !== undefined && !meta?.done) {
+          loggedFirstToken = true;
+          logger.info('ai', 'stream_first_token', { modelId: meta.modelId, ttftMs: meta.ttftMs });
+        }
+        if (meta?.done) finalMeta = meta;
       },
       onChunk: (chunk) => {
         if (win && !win.isDestroyed()) {
@@ -935,11 +967,23 @@ secureHandle('ai-stream-start', async (_event, payload = {}) => {
         }
       },
     });
+    logger.info('ai', 'stream_complete', {
+      modelId: finalMeta?.modelId || payload?.modelId || '',
+      ttftMs: finalMeta?.ttftMs ?? null,
+      totalMs: finalMeta?.totalMs ?? null,
+      chars: fullText ? fullText.length : 0,
+    });
     return { ok: true, fullText };
   } catch (err) {
     if (controller.signal.aborted || err?.name === 'AbortError') {
+      logger.info('ai', 'stream_aborted', { modelId: payload?.modelId || '' });
       return { ok: false, aborted: true, error: 'Request aborted' };
     }
+    logger.error('ai', 'stream_error', {
+      provider: payload?.provider || 'gemini',
+      modelId: payload?.modelId || '',
+      error: err?.message || 'AI stream failed',
+    });
     return { ok: false, aborted: false, error: err?.message || 'AI stream failed' };
   } finally {
     activeAiControllers.delete(requestId);
@@ -952,9 +996,10 @@ secureHandle('ai-transcribe-snippet', async (_event, payload = {}) => {
     : `stt-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   const controller = new AbortController();
   activeAiControllers.set(requestId, controller);
+  const sttStart = Date.now();
 
   try {
-    return await transcribeLiveSnippetProxy(payload, {
+    const res = await transcribeLiveSnippetProxy(payload, {
       getStoredKey,
       getAudioBuffer: getMainAudioBuffer,
       signal: controller.signal,
@@ -964,6 +1009,15 @@ secureHandle('ai-transcribe-snippet', async (_event, payload = {}) => {
         }
       },
     });
+    if (!payload?.isPartial) {
+      logger.info('ear', 'stt_complete', {
+        durationMs: Date.now() - sttStart,
+        isSilence: Boolean(res?.isSilence),
+        chars: res?.text?.length || 0,
+        error: res?.error || undefined,
+      });
+    }
+    return res;
   } finally {
     activeAiControllers.delete(requestId);
   }
@@ -1026,7 +1080,14 @@ secureHandle('ai-warmup', async (_event, provider = 'gemini') => {
 
 // Screen capture (triggered from renderer button or hotkey)
 secureHandle('capture-screen', async (_event, options = {}) => {
-  return await captureFullScreen(options);
+  const t0 = Date.now();
+  const res = await captureFullScreen(options);
+  logger.info('screen', 'capture_screen', {
+    success: Boolean(res?.success),
+    durationMs: Date.now() - t0,
+    error: res?.success ? undefined : res?.message,
+  });
+  return res;
 });
 
 // Open image in macOS Preview / default viewer
@@ -1128,6 +1189,10 @@ systemAudioManager.onPartialAudio = (payload) => {
 };
 
 systemAudioManager.onUtterance = (payload) => {
+  logger.info('ear', 'utterance_captured', {
+    durationMs: payload?.durationMs || 0,
+    targetApp: payload?.targetApp || 'all',
+  });
   if (win && !win.isDestroyed()) {
     const refId = `utt:${payload.utteranceId}`;
     storeMainAudioBuffer(refId, payload.base64, payload.mimeType || 'audio/wav');
@@ -1140,6 +1205,7 @@ systemAudioManager.onUtterance = (payload) => {
 };
 
 systemAudioManager.onError = (message) => {
+  logger.error('ear', 'system_audio_error', { message });
   if (win && !win.isDestroyed()) {
     win.webContents.send('system-audio-error', message);
   }
@@ -1239,6 +1305,11 @@ secureHandle('start-system-audio', async (_event, targetApp = 'all') => {
       deepgramClient.stop();
       systemAudioManager.streamingSttActive = false;
     }
+    logger.info('ear', 'system_audio_start', {
+      targetApp,
+      success: Boolean(startRes?.success),
+      streamingSttActive: systemAudioManager.streamingSttActive,
+    });
     return { ...startRes, streamingSttActive: systemAudioManager.streamingSttActive };
   }
   // Windows & Linux use Chromium/Electron getDisplayMedia WASAPI loopback in renderer
@@ -1310,7 +1381,38 @@ secureHandle('set-window-opacity', (_event, opacity) => {
   return true;
 });
 
+// ─── Zero-Overhead Activity Logging IPC ─────────────────────────
+ipcMain.on('log-event', (event, entry) => {
+  const senderUrl = event?.senderFrame?.url || event?.sender?.getURL?.() || '';
+  if (!isTrustedSenderUrl(senderUrl, { distDir: DIST_DIR, allowLocalhostDev: IS_DEV_MODE })) {
+    return;
+  }
+  if (!entry || typeof entry !== 'object') return;
+  logger.log(entry.level || 'info', entry.category || 'ui', entry.event || 'activity', entry.data || null, 'renderer');
+});
+
+secureHandle('get-recent-logs', (_event, options = {}) => {
+  return {
+    ok: true,
+    logFilePath: logger.getLogFilePath(),
+    entries: logger.getRecentLogs(options),
+  };
+});
+
+secureHandle('open-logs-folder', async () => {
+  const dir = logger.getLogDir();
+  if (!dir) return { ok: false };
+  await shell.openPath(dir);
+  return { ok: true, dir };
+});
+
+secureHandle('clear-logs', async () => {
+  return await logger.clearLogs();
+});
+
 app.on('will-quit', () => {
+  logger.info('app', 'will_quit');
+  logger.flushSync();
   globalShortcut.unregisterAll();
   abortAllActiveAiRequests();
   deepgramClient.stop();

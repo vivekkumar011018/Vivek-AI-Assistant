@@ -3,7 +3,6 @@ import AVATAR_DATA_URL from '../assets/avatar';
 import { EAR_TRIGGER_MODES } from '../ai';
 import MarkdownMessage from './MarkdownMessage';
 import AudioWaveform from './AudioWaveform';
-import SpokenProgressBar from './SpokenProgressBar';
 import { isWindowsPlatform, modShortcut, ctrlShortcut } from '../utils/platform';
 import { EAR_SOURCE_MODES, getEarSourceMeta, getNextEarSourceMode } from '../utils/earControls';
 import LightboxModal from './LightboxModal';
@@ -36,11 +35,6 @@ export default function GazeTeleprompter({
   partialCaption = null,
   latestTranscriptEntry = null,
   ignoredSpeechNotice = null,
-  spokenProgress = null,
-  rescueCue = null,
-  isCandidateSpeaking = false,
-  onToggleCheckpoint,
-  onDismissRescue,
   input,
   inputRef,
   gazeViewportRef,
@@ -491,27 +485,7 @@ export default function GazeTeleprompter({
             <div className={`gaze-answer-body ${activeTurn.answerMsg?.isError ? 'gaze-answer-error' : ''}`}>
               {activeTurn.answerMsg?.text ? (
                 <>
-                  {!isTurnGenerating && !activeTurn.answerMsg?.isError && activeTurnIndex === qaTurns.length - 1 && (
-                    <SpokenProgressBar
-                      compact
-                      progress={spokenProgress}
-                      rescueCue={rescueCue}
-                      isCandidateSpeaking={isCandidateSpeaking}
-                      onToggleCheckpoint={onToggleCheckpoint}
-                      onDismissRescue={onDismissRescue}
-                    />
-                  )}
-                  <MarkdownMessage
-                    content={activeTurn.answerMsg.text}
-                    spokenProgress={
-                      !isTurnGenerating && activeTurnIndex === qaTurns.length - 1 ? spokenProgress : null
-                    }
-                    rescueTargetId={
-                      !isTurnGenerating && activeTurnIndex === qaTurns.length - 1
-                        ? rescueCue?.targetCheckpointId || null
-                        : null
-                    }
-                  />
+                  <MarkdownMessage content={activeTurn.answerMsg.text} />
                   {isTurnGenerating && (
                     <span className="streaming-cursor" />
                   )}

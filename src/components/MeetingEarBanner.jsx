@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
 import { EAR_TRIGGER_MODES } from '../ai';
-import LiveTranscriptPanel from './LiveTranscriptPanel';
 import AudioWaveform from './AudioWaveform';
 import { isWindowsPlatform, modShortcut } from '../utils/platform';
 
@@ -22,17 +21,12 @@ export default function MeetingEarBanner({
   targetApp,
   runningApps,
   latencyMode,
-  transcriptEntries = [],
-  partialCaption = null,
-  isLoading = false,
   onAnswerNow,
   onStopEar,
   onSourceChange,
   onTriggerModeChange,
   onTargetAppChange,
   onRefreshApps,
-  onAnswerTranscriptEntry,
-  onClearTranscript,
 }) {
   const [showConfigMenu, setShowConfigMenu] = useState(false);
   const configRef = useRef(null);
@@ -80,7 +74,7 @@ export default function MeetingEarBanner({
             {earStatus === 'generating'
               ? 'Answering...'
               : earStatus === 'speaking'
-              ? `Hearing (${latencyMode === 'instant' ? '0.8s' : latencyMode === 'balanced' ? '1.4s' : '2.2s'} hold)`
+              ? `Hearing (${latencyMode === 'instant' ? '0.6s' : latencyMode === 'balanced' ? '1.4s' : '2.2s'} hold)`
               : 'Listening'}
           </span>
         </div>
@@ -187,14 +181,6 @@ export default function MeetingEarBanner({
           )}
         </div>
       </div>
-
-      <LiveTranscriptPanel
-        entries={transcriptEntries}
-        partialCaption={partialCaption}
-        isLoading={isLoading}
-        onAnswerEntry={onAnswerTranscriptEntry}
-        onClear={onClearTranscript}
-      />
     </div>
   );
 }

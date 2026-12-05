@@ -13,10 +13,10 @@ const PARTIAL_EMIT_INTERVAL_MS = 1250; // Prevent Gemini free-tier RPM flooding 
 
 const VAD_PROFILES = {
   instant: {
-    shortSilenceMs: 850,   // Crisp end-of-question trigger while clearing natural <600ms comma/breath pauses
-    longSilenceMs: 1250,   // Multi-sentence thoughts finalize rapidly once speaker stops
-    minSpeechDurationMs: 320,
-    pollIntervalMs: 35,
+    shortSilenceMs: 600,   // Ultra-fast end-of-question trigger while clearing natural <500ms comma/breath pauses
+    longSilenceMs: 950,    // Multi-sentence thoughts finalize rapidly once speaker stops
+    minSpeechDurationMs: 280,
+    pollIntervalMs: 25,
   },
   balanced: {
     shortSilenceMs: 1450,
@@ -190,7 +190,7 @@ class SystemAudioManager {
         this.quickEndpointUtteranceId &&
         this.quickEndpointUtteranceId === this.currentUtteranceId;
       const baseSilenceMs = speechDuration >= 4500 ? this.longSilenceMs : this.shortSilenceMs;
-      const targetSilenceMs = useQuickEndpoint ? Math.min(baseSilenceMs, 480) : baseSilenceMs;
+      const targetSilenceMs = useQuickEndpoint ? Math.min(baseSilenceMs, 380) : baseSilenceMs;
 
       if (silenceDuration >= targetSilenceMs) {
         if (speechDuration >= this.minSpeechDurationMs) {

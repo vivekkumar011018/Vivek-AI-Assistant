@@ -1,11 +1,11 @@
 import AVATAR_DATA_URL from "./assets/avatar";
-import { useState, useEffect, useCallback, useRef } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import './App.css';
 import ChatView from './components/ChatView';
 import SettingsView from './components/SettingsView';
-import FollowUpSidebar from './components/FollowUpSidebar';
 import StealthTooltip from './components/StealthTooltip';
 import { modShortcut } from './utils/platform';
+import { installGlobalErrorLogging, logActivity } from './utils/logger';
 import {
   DEFAULT_ANSWER_BOX_WIDTH,
   DEFAULT_ANSWER_BOX_MAX_HEIGHT,
@@ -75,19 +75,32 @@ function App() {
   const [isReady, setIsReady] = useState(false);
   const [isLogoMode, setIsLogoMode] = useState(false);
   const [isGazeMode, setIsGazeMode] = useState(false);
-  const [isSuggestOpen, setIsSuggestOpen] = useState(true);
-  const [isSuggestMinimized, setIsSuggestMinimized] = useState(false);
-  const [isMainLoading, setIsMainLoading] = useState(false);
-  const [followUpState, setFollowUpState] = useState({
-    baseQuestion: '',
-    suggestions: [],
-    isLoading: false,
-    error: '',
-    latencyMs: null,
-    cached: false,
+  const [cursorStealth, setCursorStealth] = useState(() => {
+    try {
+      const saved = localStorage.getItem('vivek_ai_cursor_stealth_v1');
+      return saved === null ? true : JSON.parse(saved) !== false;
+    } catch {
+      return true;
+    }
   });
-  const userDismissedSuggestRef = useRef(false);
-  const chatFollowUpActionsRef = useRef(null);
+
+  const handleToggleCursorStealth = useCallback(() => {
+    setCursorStealth((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem('vivek_ai_cursor_stealth_v1', JSON.stringify(next));
+      } catch {
+        // ignore storage errors
+      }
+      logActivity('settings', 'cursor_stealth_toggle', { enabled: next });
+      return next;
+    });
+  }, []);
+
+  useEffect(() => {
+    installGlobalErrorLogging();
+    logActivity('app', 'renderer_mounted');
+  }, []);
 
   // Load Zero-Key Vault metadata (hasKeys + masked hints) and preferences on startup
   useEffect(() => {
@@ -585,36 +598,6 @@ function App() {
     return { ok: false, error: 'Unknown settings section' };
   };
 
-  const handleToggleSuggestPanel = useCallback(() => {
-    if (!isSuggestOpen) {
-      userDismissedSuggestRef.current = false;
-      setIsSuggestMinimized(false);
-      setIsSuggestOpen(true);
-      return;
-    }
-    if (isSuggestMinimized) {
-      setIsSuggestMinimized(false);
-      return;
-    }
-    userDismissedSuggestRef.current = true;
-    setIsSuggestOpen(false);
-  }, [isSuggestOpen, isSuggestMinimized]);
-
-  const handleAutoOpenSuggestPanel = useCallback(() => {
-    if (!userDismissedSuggestRef.current) {
-      setIsSuggestOpen(true);
-    }
-  }, []);
-
-  const handleToggleSuggestMinimize = useCallback(() => {
-    setIsSuggestMinimized((prev) => !prev);
-  }, []);
-
-  const handleCloseSuggestPanel = useCallback(() => {
-    userDismissedSuggestRef.current = true;
-    setIsSuggestOpen(false);
-  }, []);
-
   const modelInfo = getActiveModelInfo();
   const bgAlpha = (opacity / 100).toFixed(2);
   const blurPx = Math.max(2, Math.round((opacity / 100) * 16));
@@ -638,20 +621,12 @@ function App() {
   };
   const hasResumeContext = !!(resume.trim() || jobDescription.trim());
   const activeGazeUI = isGazeMode && view === 'chat';
-  const showLeftDock = isSuggestOpen && view === 'chat' && !activeGazeUI && !isLogoMode;
-  const targetSideWidth = !showLeftDock ? 0 : isSuggestMinimized ? 46 : 272;
-
-  useEffect(() => {
-    if (window.ghostly?.setSidePanelWidth) {
-      window.ghostly.setSidePanelWidth(targetSideWidth).catch(() => {});
-    }
-  }, [targetSideWidth]);
 
   // ─── COMPACT FLOATING LOGO VIEW ─────────────────────────────────
   if (isLogoMode) {
     return (
       <div
-        className="logo-bubble-container"
+        className={`logo-bubble-container ${cursorStealth ? 'cursor-stealth' : ''}`}
         onClick={handleRestoreFromLogo}
         data-tip={`Vivek AI (Click to expand · ${modShortcut('M')})`}
       >
@@ -674,23 +649,9 @@ function App() {
   // ─── FULL HUD OR CAMERA-GAZE TELEPROMPTER VIEW ──────────────────
   return (
     <div
-      className={`hud-workspace ${showLeftDock ? 'hud-workspace-split' : ''}`}
+      className={`hud-workspace ${cursorStealth ? 'cursor-stealth' : ''}`}
       style={workspaceThemeVars}
     >
-      {showLeftDock && (
-        <FollowUpSidebar
-          state={followUpState}
-          bgAlpha={bgAlpha}
-          blurPx={blurPx}
-          isMainLoading={isMainLoading}
-          isMinimized={isSuggestMinimized}
-          onToggleMinimize={handleToggleSuggestMinimize}
-          onSelectQuestion={(q) => chatFollowUpActionsRef.current?.askSuggestedQuestion?.(q)}
-          onPrefetchQuestion={(q) => chatFollowUpActionsRef.current?.prefetchSuggestedQuestion?.(q)}
-          onRefresh={() => chatFollowUpActionsRef.current?.refreshSuggestions?.()}
-          onClose={handleCloseSuggestPanel}
-        />
-      )}
       <div
         className={`hud ${activeGazeUI ? 'hud-gaze' : ''}`}
         style={{
@@ -794,6 +755,8 @@ function App() {
           currentResponseLength={responseLength}
           currentResponseTone={responseTone}
           currentCustomInstructions={customInstructions}
+          cursorStealth={cursorStealth}
+          onToggleCursorStealth={handleToggleCursorStealth}
           onOpacityChange={handleOpacityLiveChange}
           onResponseOpacityChange={handleResponseOpacityLiveChange}
           onAnswerBoxDimensionsChange={handleAnswerBoxDimensionsLiveChange}
@@ -817,14 +780,6 @@ function App() {
           onChangeAnswerBoxDimensions={handleAnswerBoxDimensionsCommit}
           isGazeMode={isGazeMode}
           onToggleGazeMode={handleToggleGazeMode}
-          isSuggestOpen={isSuggestOpen}
-          isSuggestMinimized={isSuggestMinimized}
-          followUpCount={followUpState.suggestions.length}
-          onToggleSuggestPanel={handleToggleSuggestPanel}
-          onAutoOpenSuggestPanel={handleAutoOpenSuggestPanel}
-          onFollowUpStateChange={setFollowUpState}
-          onMainLoadingChange={setIsMainLoading}
-          followUpActionsRef={chatFollowUpActionsRef}
         />
       )}
 
